@@ -410,6 +410,7 @@ class AuctionLogic(QObject):
             max_pages = 100
             max_stale_retries = 3
             stale_retries = 0
+            total_rows_scanned = 0
 
             while page_count <= max_pages:
                 logging.info(f"페이지 {page_count}에서 아이템 수집 중...")
@@ -419,6 +420,7 @@ class AuctionLogic(QObject):
                         logging.info("페이지에 아이템이 없습니다. 수집을 종료합니다.")
                         break
 
+                    total_rows_scanned += len(item_rows)
                     added_on_page = 0
                     for item_row in item_rows:
                         try:
@@ -471,6 +473,10 @@ class AuctionLogic(QObject):
                     logging.error(f"페이지 처리 중 예상치 못한 오류 발생: {e}. 수집을 종료합니다.")
                     break
 
+            logging.info(
+                f"===== 목록 수집 완료 [{user_id}] : 총 {page_count}페이지 / {total_rows_scanned}행 검사 → 총 {len(self.itemList)}개 수집 ====="
+            )
+
             if self.itemList:
                 logging.info(f"총 {len(self.itemList)}개 아이템 취소/재등록 시작.")
                 self.auctionCancel(driver, user_id=user_id)
@@ -517,6 +523,7 @@ class AuctionLogic(QObject):
             max_stale_retries = 3
             stale_retries = 0
             older_pages_streak = 0
+            total_rows_scanned = 0
 
             while page_count <= max_pages:
                 try:
@@ -525,6 +532,7 @@ class AuctionLogic(QObject):
                         logging.info("페이지에 아이템이 없습니다. 수집을 종료합니다.")
                         break
 
+                    total_rows_scanned += len(item_rows)
                     added_on_page = 0
                     page_dates = []
                     for item_row in item_rows:
@@ -590,6 +598,10 @@ class AuctionLogic(QObject):
                 except (NoSuchElementException, TimeoutException) as e:
                     logging.error(f"페이지 처리 중 오류 발생: {e}. 수집을 종료합니다.")
                     break
+
+            logging.info(
+                f"===== {task_name} 목록 수집 완료 [{user_id}] : 총 {page_count}페이지 / {total_rows_scanned}행 검사 → 총 {len(self.itemList)}개 수집 ====="
+            )
 
             if self.itemList:
                 logging.info(f"총 {len(self.itemList)}개 {task_name} 아이템 재등록 시작.")
