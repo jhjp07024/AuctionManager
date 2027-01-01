@@ -310,20 +310,38 @@ class AuctionLogic(QObject):
             self._wait_until(wait, EC.presence_of_element_located, 'LOGIN.id_input').send_keys(user_id)
             self._wait_until(wait, EC.presence_of_element_located, 'LOGIN.password_input').send_keys(password)
             self._wait_until(wait, EC.element_to_be_clickable, 'LOGIN.login_button').click()
-            self._wait_until(wait, EC.element_to_be_clickable, 'NAVIGATION.sell_plus_link').click()
+
+            # 로그인 완료(signin 페이지 이탈) 대기
+            wait.until(lambda d: 'signin.auction.co.kr' not in d.current_url.lower())
+            logging.info(f"계정 [{user_id}] 로그인 리다이렉트 완료: {driver.current_url}")
+
+            # sell_plus_link가 존재하면 클릭하고, 페이지 구조 변경 등으로 없으면 바로 판매관리로 이동
+            try:
+                short_wait = WebDriverWait(driver, 3)
+                self._wait_until(short_wait, EC.element_to_be_clickable, 'NAVIGATION.sell_plus_link').click()
+            except TimeoutException:
+                logging.info("sell_plus_link 미노출 — 판매관리 페이지로 직접 이동합니다.")
+
             driver.get('http://sell3.auction.co.kr/SellBasic/SellbasicDefault.aspx')
-            if len(driver.window_handles) > 1:
-                driver.switch_to.window(driver.window_handles[1])
+            main_handle = driver.window_handles[0]
+            for handle in list(driver.window_handles[1:]):
+                driver.switch_to.window(handle)
                 driver.close()
-            driver.switch_to.window(driver.window_handles[0])
+            driver.switch_to.window(main_handle)
+
             iframe1 = self._wait_until(wait, EC.presence_of_element_located, 'NAVIGATION.main_iframe')
             driver.switch_to.frame(iframe1)
             iframe2 = self._wait_until(wait, EC.presence_of_element_located, 'NAVIGATION.item_list_iframe')
             driver.switch_to.frame(iframe2)
             return wait
         except TimeoutException as e:
+            current_url = ""
+            try:
+                current_url = driver.current_url
+            except Exception:
+                pass
             error_msg = f"로그인 중 페이지 로딩 시간이 초과되었습니다.\n계정({user_id}) 정보를 확인해주세요."
-            logging.error(f"계정 [{user_id}] 로그인 실패: {e}")
+            logging.error(f"계정 [{user_id}] 로그인 실패 (현재 URL: {current_url}): {e}")
             self.error_signal.emit("로그인 오류", error_msg)
             return None
 
