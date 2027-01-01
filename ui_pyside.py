@@ -5,7 +5,7 @@ import logging
 import qtawesome as qta
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
-    QLabel, QLineEdit, QComboBox, QPushButton, QRadioButton, QListWidget, QTextEdit, QMessageBox,
+    QLabel, QLineEdit, QComboBox, QPushButton, QRadioButton, QCheckBox, QListWidget, QTextEdit, QMessageBox,
     QTabWidget, QProgressBar, QSpinBox, QInputDialog
 )
 from PySide6.QtCore import Qt, QPoint
@@ -33,6 +33,11 @@ class CustomTitleBar(QWidget):
         self.theme_button.setObjectName("controlButton")
         self.theme_button.setFixedSize(36, 28)
         layout.addWidget(self.theme_button)
+        self.tray_button = QPushButton(qta.icon('fa5s.compress-arrows-alt'), "")
+        self.tray_button.setObjectName("controlButton")
+        self.tray_button.setToolTip("시스템 트레이로 숨기기")
+        self.tray_button.setFixedSize(36, 28)
+        layout.addWidget(self.tray_button)
         self.minimize_button = QPushButton(qta.icon('fa5s.window-minimize'), "")
         self.maximize_button = QPushButton(qta.icon('fa5s.window-maximize'), "")
         self.close_button = QPushButton(qta.icon('fa5s.times'), "")
@@ -118,6 +123,8 @@ class AuctionAppUIPySide(QWidget):
         self.re_reg_button = QPushButton(qta.icon('fa5s.redo-alt'), " 재등록")
         self.expire_button = QPushButton(qta.icon('fa5s.calendar-times'), " 경매만료")
         self.repair_button = QPushButton(qta.icon('fa5s.tools'), " 에러복구")
+        self.resume_backup_button = QPushButton(qta.icon('fa5s.history'), " 중단 작업 복구")
+        self.resume_backup_button.setVisible(False)
         
         self.ListB = QListWidget()
         self.add_to_list_button = QPushButton(qta.icon('fa5s.plus-square'), " 작업 목록에 추가")
@@ -135,14 +142,36 @@ class AuctionAppUIPySide(QWidget):
         self.stop_loop_button = QPushButton(qta.icon('fa5s.stop-circle'), " 스케줄러 중지")
         self.stop_loop_button.setObjectName("danger")
         self.stop_loop_button.setEnabled(False)
+        self.scheduler_status_label = QLabel("스케줄러 대기 중")
+        self.scheduler_status_label.setObjectName("statusLabel")
+        self.scheduler_status_label.setAlignment(Qt.AlignCenter)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setVisible(False)
+
+        self.settings_tab = QWidget()
+        self.settings_tab.setObjectName("settingsTab")
+        self.headless_checkbox = QCheckBox("브라우저 숨김 실행 (Headless 모드)")
+        self.chrome_version_entry = QLineEdit()
+        self.chrome_version_entry.setPlaceholderText("비워두면 자동 감지 (예: 145)")
+        self.end_hour_entry = QLineEdit()
+        self.end_hour_entry.setPlaceholderText("00")
+        self.end_min_entry = QLineEdit()
+        self.end_min_entry.setPlaceholderText("00")
+        self.shipping_type_combo = QComboBox()
+        self.shipping_type_combo.addItem("무료 (1)", "1")
+        self.shipping_type_combo.addItem("유료/선결제 (2)", "2")
+        self.shipping_type_combo.addItem("착불 (3)", "3")
+        self.shipping_price_entry = QLineEdit()
+        self.shipping_price_entry.setPlaceholderText("3000")
+        self.save_settings_button = QPushButton(qta.icon('fa5s.save'), " 설정 저장")
+        self.save_settings_button.setObjectName("primary")
+
         self.controls = [
             self.id_combo, self.password_entry, self.error_date_entry, self.change_price_entry,
             self.period_radio_3, self.period_radio_5, self.period_radio_7,
             self.loop_interval_spinbox, self.div_loop_interval_spinbox,
-            self.re_reg_button, self.expire_button, self.repair_button,
+            self.re_reg_button, self.expire_button, self.repair_button, self.resume_backup_button,
             self.add_to_list_button, self.clear_list_button, self.add_db_button, self.del_db_button, self.change_pw_button,
             self.loop_button, self.div_loop_button
         ]
@@ -203,6 +232,7 @@ class AuctionAppUIPySide(QWidget):
         left_layout.addWidget(db_manage_group)
         left_layout.addWidget(options_group)
         left_layout.addLayout(actions_layout)
+        left_layout.addWidget(self.resume_backup_button)
         left_layout.addStretch(1)
 
         right_panel = QWidget()
@@ -223,6 +253,7 @@ class AuctionAppUIPySide(QWidget):
         right_layout.addWidget(self.loop_button)
         right_layout.addWidget(self.div_loop_button)
         right_layout.addWidget(self.stop_loop_button)
+        right_layout.addWidget(self.scheduler_status_label)
         right_layout.addStretch(1)
         
         footer_label = QLabel("Designed by 프레이져")
@@ -236,8 +267,38 @@ class AuctionAppUIPySide(QWidget):
         log_tab = QWidget()
         log_layout = QVBoxLayout(log_tab)
         log_layout.addWidget(self.log_viewer)
+
+        settings_layout = QVBoxLayout(self.settings_tab)
+        settings_layout.setSpacing(16)
+        settings_layout.setContentsMargins(20, 20, 20, 20)
+
+        browser_group = QGroupBox("브라우저 설정")
+        browser_grid = QGridLayout(browser_group)
+        browser_grid.addWidget(self.headless_checkbox, 0, 0, 1, 2)
+        browser_grid.addWidget(QLabel("크롬 메인 버전"), 1, 0)
+        browser_grid.addWidget(self.chrome_version_entry, 1, 1)
+        browser_grid.setColumnStretch(1, 1)
+
+        reg_group = QGroupBox("재등록 기본 옵션")
+        reg_grid = QGridLayout(reg_group)
+        reg_grid.addWidget(QLabel("종료 시(Hour)"), 0, 0)
+        reg_grid.addWidget(self.end_hour_entry, 0, 1)
+        reg_grid.addWidget(QLabel("종료 분(Min)"), 1, 0)
+        reg_grid.addWidget(self.end_min_entry, 1, 1)
+        reg_grid.addWidget(QLabel("배송비 유형"), 2, 0)
+        reg_grid.addWidget(self.shipping_type_combo, 2, 1)
+        reg_grid.addWidget(QLabel("배송비(원)"), 3, 0)
+        reg_grid.addWidget(self.shipping_price_entry, 3, 1)
+        reg_grid.setColumnStretch(1, 1)
+
+        settings_layout.addWidget(browser_group)
+        settings_layout.addWidget(reg_group)
+        settings_layout.addStretch(1)
+        settings_layout.addWidget(self.save_settings_button)
+
         tabs.addTab(self.main_tab, "메인")
         tabs.addTab(log_tab, "실시간 로그")
+        tabs.addTab(self.settings_tab, "설정")
 
     def _apply_styles(self):
         self.setWindowTitle("Auction Manager")
@@ -268,12 +329,64 @@ class AuctionAppUIPySide(QWidget):
             self.re_reg_button,
             self.expire_button,
             self.repair_button,
+            self.resume_backup_button,
             self.loop_interval_spinbox,
             self.div_loop_interval_spinbox,
         )
         for widget in scheduler_targets:
             widget.setEnabled(not running)
         self.stop_loop_button.setEnabled(running)
+
+    def update_scheduler_status(self, text: str):
+        """스케줄러 상태 라벨 텍스트를 갱신한다."""
+        self.scheduler_status_label.setText(text)
+
+    def set_backup_available(self, available: bool, count: int = 0):
+        """중단 작업 백업 존재 여부에 따라 복구 버튼 표시와 건수를 갱신한다."""
+        if available:
+            self.resume_backup_button.setText(f" 중단 작업 복구 ({count}건)")
+            self.resume_backup_button.setVisible(True)
+        else:
+            self.resume_backup_button.setVisible(False)
+
+    def load_settings_to_ui(self, browser_options, item_reg_options):
+        """브라우저·재등록 기본 옵션 딕셔너리를 설정 탭 위젯에 반영한다."""
+        browser_opts = browser_options or {}
+        reg_opts = item_reg_options or {}
+
+        headless_val = browser_opts.get('headless', False)
+        if isinstance(headless_val, str):
+            headless_checked = headless_val.strip().lower() in ('1', 'true', 'yes', 'on')
+        else:
+            headless_checked = bool(headless_val)
+        self.headless_checkbox.setChecked(headless_checked)
+
+        chrome_ver = browser_opts.get('chrome_version_main', '')
+        self.chrome_version_entry.setText('' if chrome_ver is None else str(chrome_ver).strip())
+
+        self.end_hour_entry.setText(str(reg_opts.get('end_hour', '') or '').strip())
+        self.end_min_entry.setText(str(reg_opts.get('end_min', '') or '').strip())
+
+        shipping_type = str(reg_opts.get('shipping_type', '1') or '1').strip()
+        idx = self.shipping_type_combo.findData(shipping_type)
+        if idx >= 0:
+            self.shipping_type_combo.setCurrentIndex(idx)
+
+        self.shipping_price_entry.setText(str(reg_opts.get('shipping_price', '') or '').strip())
+
+    def get_settings_from_ui(self):
+        """설정 탭 위젯 값을 (browser_dict, item_reg_dict) 튜플로 반환한다."""
+        browser_dict = {
+            'headless': self.headless_checkbox.isChecked(),
+            'chrome_version_main': self.chrome_version_entry.text().strip(),
+        }
+        item_reg_dict = {
+            'end_hour': self.end_hour_entry.text().strip(),
+            'end_min': self.end_min_entry.text().strip(),
+            'shipping_type': self.shipping_type_combo.currentData(),
+            'shipping_price': self.shipping_price_entry.text().strip(),
+        }
+        return browser_dict, item_reg_dict
 
     def show_error_message(self, title, message): QMessageBox.critical(self, title, message)
     def show_info_message(self, title, message): QMessageBox.information(self, title, message)

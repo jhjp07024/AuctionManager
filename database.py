@@ -266,20 +266,46 @@ def get_auction_accounts(user_id):
     finally:
         if conn.open: cursor.close(); conn.close()
 
-def add_auction_account(user_id, auction_id, auction_password):
+def add_auction_account(user_id, auction_id, auction_password=""):
+    """DB에는 옥션 아이디만 저장합니다 (비밀번호는 로컬 DPAPI 저장소에 별도 보관)."""
     conn = get_db_connection()
     if not conn: return False, "데이터베이스에 연결할 수 없습니다."
     try:
         cursor = conn.cursor()
         cursor.execute("SELECT COUNT(id) FROM auction_accounts WHERE user_id = %s", (user_id,))
         if cursor.fetchone()[0] >= 10: return False, "최대 10개의 옥션 계정만 등록할 수 있습니다."
-        cursor.execute("INSERT INTO auction_accounts (user_id, auction_id, auction_password) VALUES (%s, %s, %s)", (user_id, auction_id, auction_password))
+        cursor.execute(
+            "INSERT INTO auction_accounts (user_id, auction_id, auction_password) VALUES (%s, %s, %s)",
+            (user_id, auction_id, ""),
+        )
         conn.commit()
-        return True, "옥션 계정이 추가되었습니다."
+        return True, "옥션 계정이 추가되었습니다. (비밀번호는 이 PC에 암호화 저장)"
     except Error as e:
         logging.error(f"옥션 계정 추가 중 오류 발생: {e}"); return False, f"오류가 발생했습니다: {e}"
     finally:
         if conn.open: cursor.close(); conn.close()
+
+
+def clear_auction_account_password(user_id, auction_id):
+    """로컬로 이관 완료된 옥션 계정의 DB 평문 비밀번호를 비웁니다."""
+    conn = get_db_connection()
+    if not conn:
+        return False
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE auction_accounts SET auction_password = '' WHERE user_id = %s AND auction_id = %s",
+            (user_id, auction_id),
+        )
+        conn.commit()
+        return True
+    except Error as e:
+        logging.error(f"DB 평문 비밀번호 정리 중 오류 발생: {e}")
+        return False
+    finally:
+        if conn.open:
+            cursor.close()
+            conn.close()
 
 def delete_auction_account(account_id, user_id):
     conn = get_db_connection()

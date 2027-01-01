@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $false)]
     [string]$Version,
 
@@ -11,9 +11,9 @@ param(
 $ErrorActionPreference = "Stop"
 
 # 1. Python 탐색
-$python = "C:\Users\이재환\AppData\Local\Programs\Python\Python312\python.exe"
+$python = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
 if (-not (Test-Path $python)) {
-    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    $cmd = Get-Command python -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch 'WindowsApps' } | Select-Object -First 1
     if ($cmd) { $python = $cmd.Source } else { throw "Python 3.12를 찾을 수 없습니다." }
 }
 
@@ -29,7 +29,7 @@ $tag = "v$cleanVer"
 
 # 3. 문법 검증
 Write-Host "[1/3] 문법 검증 중..." -ForegroundColor Cyan
-& $python -m py_compile main_pyside.py ui_pyside.py login_ui.py logic.py database.py updater.py
+& $python -m py_compile main_pyside.py ui_pyside.py login_ui.py logic.py database.py local_credentials.py updater.py
 if ($LASTEXITCODE -ne 0) { throw "문법 검증 실패" }
 
 # 4. 로컬 빌드 전용 옵션

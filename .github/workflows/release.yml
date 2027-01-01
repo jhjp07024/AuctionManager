@@ -41,7 +41,7 @@ jobs:
       - name: Syntax check
         shell: pwsh
         run: |
-          python -m py_compile main_pyside.py ui_pyside.py login_ui.py logic.py database.py updater.py
+          python -m py_compile main_pyside.py ui_pyside.py login_ui.py logic.py database.py local_credentials.py updater.py
 
       - name: Resolve version and check if release is needed
         id: version

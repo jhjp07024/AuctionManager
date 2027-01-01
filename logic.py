@@ -43,7 +43,21 @@ class AuctionLogic(QObject):
             default_item_reg_options.update(item_reg_options)
         self.item_reg_options = default_item_reg_options
         self.loopStartDay = None
+        self._scheduler_mode = None
+        self._scheduler_run_count = 0
         self.sched = BackgroundScheduler(daemon=True)
+
+    def update_runtime_options(self, browser_options=None, item_reg_options=None):
+        """앱 재시작 없이 브라우저 및 재등록 옵션을 동적으로 갱신합니다."""
+        if browser_options is not None:
+            if isinstance(self.browser_options, dict):
+                self.browser_options.update(browser_options)
+            else:
+                self.browser_options = dict(browser_options)
+            logging.info("브라우저 런타임 옵션이 갱신되었습니다.")
+        if item_reg_options is not None:
+            self.item_reg_options.update(item_reg_options)
+            logging.info("재등록 런타임 옵션이 갱신되었습니다.")
 
     @staticmethod
     def _resolve_file_path(file_path):
@@ -120,6 +134,8 @@ class AuctionLogic(QObject):
         )
         logging.info(f"===== '연속 동작' 스케줄링 시작 요청 (간격: {interval}분) =====")
         self.loopStartDay = datetime.now()
+        self._scheduler_mode = '연속'
+        self._scheduler_run_count = 0
         if self.sched.running:
             self.sched.shutdown(wait=False)
             logging.warning("기존 스케줄러를 종료합니다.")
@@ -153,6 +169,8 @@ class AuctionLogic(QObject):
         )
         logging.info(f"===== '분할 동작' 스케줄링 시작 요청 (간격: {interval}분) =====")
         self.loopStartDay = datetime.now()
+        self._scheduler_mode = '분할'
+        self._scheduler_run_count = 0
         if self.sched.running:
             self.sched.shutdown(wait=False)
             logging.warning("기존 스케줄러를 종료합니다.")
@@ -175,14 +193,40 @@ class AuctionLogic(QObject):
     def stopScheduler(self):
         if self.sched and self.sched.running:
             self.sched.shutdown(wait=False)
+            self._scheduler_mode = None
             self.scheduler_state_changed.emit(False)
             logging.info("스케줄러가 중지되었습니다.")
+        else:
+            self._scheduler_mode = None
+
+    def get_scheduler_status(self):
+        running = bool(self.sched and self.sched.running)
+        next_run_time = None
+        remaining_seconds = None
+        if running:
+            try:
+                jobs = self.sched.get_jobs()
+                if jobs:
+                    next_run_time = jobs[0].next_run_time
+            except Exception:
+                next_run_time = None
+            if self.loopStartDay is not None:
+                elapsed = (datetime.now() - self.loopStartDay).total_seconds()
+                remaining_seconds = max(0, int(86400 - elapsed))
+        return {
+            'running': running,
+            'mode': self._scheduler_mode if running else None,
+            'next_run_time': next_run_time,
+            'remaining_seconds': remaining_seconds,
+            'run_count': self._scheduler_run_count,
+        }
 
     def divLoopJob(self, accounts=None, task_params=None):
         diff = datetime.now() - self.loopStartDay
         if diff.days > 0:
             if self.sched.running:
                 self.sched.shutdown(wait=False)
+            self._scheduler_mode = None
             self.scheduler_state_changed.emit(False)
             logging.warning("작업 시작일로부터 24시간이 경과하여 스케줄러를 영구적으로 중지합니다.")
             self.info_signal.emit("스케줄러 종료", "24시간이 경과하여 분할 동작 스케줄러가 자동으로 종료되었습니다.")
@@ -190,6 +234,7 @@ class AuctionLogic(QObject):
         if not accounts:
             logging.warning("작업 대상 계정이 없어 분할 동작을 건너뜁니다.")
             return
+        self._scheduler_run_count += 1
         base_params = dict(task_params) if task_params is not None else {}
         for account in accounts:
             job_params = dict(base_params)
@@ -202,6 +247,7 @@ class AuctionLogic(QObject):
         if diff.days > 0:
             if self.sched.running:
                 self.sched.shutdown(wait=False)
+            self._scheduler_mode = None
             self.scheduler_state_changed.emit(False)
             logging.warning("작업 시작일로부터 24시간이 경과하여 스케줄러를 영구적으로 중지합니다.")
             self.info_signal.emit("스케줄러 종료", "24시간이 경과하여 연속 동작 스케줄러가 자동으로 종료되었습니다.")
@@ -209,6 +255,7 @@ class AuctionLogic(QObject):
         if not accounts:
             logging.warning("작업 대상 계정이 없어 연속 동작을 건너뜁니다.")
             return
+        self._scheduler_run_count += 1
         base_params = dict(task_params) if task_params is not None else {}
         for account in accounts:
             job_params = dict(base_params)
@@ -367,13 +414,15 @@ class AuctionLogic(QObject):
                 logging.info(f"총 {len(self.itemList)}개 아이템 취소/재등록 시작.")
                 self.auctionCancel(driver, user_id=user_id)
                 time.sleep(2)
-                self.itemReg(driver, price_change_str=price_change_str, period=period)
+                self.itemReg(driver, price_change_str=price_change_str, period=period, user_id=user_id)
             else:
                 logging.info(f"계정 [{user_id}]에 재등록할 아이템이 없습니다.")
         finally:
             self._safe_quit_driver(driver)
 
-    def auctionExpire(self, task_params=None):
+    def _collect_and_reregister_by_status(
+        self, task_name, expected_status, link_selector_key, link_type_flag, empty_msg, task_params=None
+    ):
         if task_params is not None:
             user_id = task_params.get('user_id', '')
             password = task_params.get('password', '')
@@ -391,7 +440,7 @@ class AuctionLogic(QObject):
             self.error_signal.emit('오류', '오류 발생일을 입력해주세요.')
             return
 
-        logging.info(f"--- 계정 [{user_id}] 경매만료 작업 시작 (대상: {error_date}) ---")
+        logging.info(f"--- 계정 [{user_id}] {task_name} 작업 시작 (대상: {error_date}) ---")
         self.itemList.clear()
         driver = self._initialize_driver()
         if not driver:
@@ -418,18 +467,18 @@ class AuctionLogic(QObject):
                             wait, EC.presence_of_element_located, 'ITEM_LIST.expire_date', row=j
                         )
                         expire_date_str = str(expireDate.get_attribute('innerHTML')).split(' ')[0]
-                        if str(biddingYn.get_attribute('innerHTML')) == "[경매] 판매기간만료" and expire_date_str == error_date:
+                        if str(biddingYn.get_attribute('innerHTML')) == expected_status and expire_date_str == error_date:
                             elm = self._wait_until(
-                                wait, EC.presence_of_element_located, 'ITEM_LIST.re_register_c_link', row=j
+                                wait, EC.presence_of_element_located, link_selector_key, row=j
                             )
                             item_no = (
                                 str(elm.get_attribute('href'))
                                 .replace("javascript:showRegistAgain('", "")
-                                .replace("', 'C')", "")
+                                .replace(f"', '{link_type_flag}')", "")
                             )
                             if item_no not in self.itemList:
                                 self.itemList.append(item_no)
-                                logging.info(f"  > 만료 아이템 추가: {item_no}")
+                                logging.info(f"  > {task_name} 아이템 추가: {item_no}")
                         elif expire_date_str < error_date:
                             raise NoSuchElementException
                 except (NoSuchElementException, TimeoutException):
@@ -444,36 +493,78 @@ class AuctionLogic(QObject):
                     break
 
             if self.itemList:
-                logging.info(f"총 {len(self.itemList)}개 만료 아이템 재등록 시작.")
+                logging.info(f"총 {len(self.itemList)}개 {task_name} 아이템 재등록 시작.")
                 self.itemNoExclude(driver, user_id=user_id)
                 time.sleep(2)
-                self.itemReg(driver, price_change_str=price_change_str, period=period)
+                self.itemReg(driver, price_change_str=price_change_str, period=period, user_id=user_id)
             else:
-                logging.info("해당 날짜에 만료된 아이템이 없습니다.")
-                self.info_signal.emit("알림", f"계정 [{user_id}]에 해당 날짜에 만료된 아이템이 없습니다.")
+                logging.info(empty_msg)
+                self.info_signal.emit("알림", f"계정 [{user_id}]에 {empty_msg}")
         finally:
             self._safe_quit_driver(driver)
 
+    def auctionExpire(self, task_params=None):
+        self._collect_and_reregister_by_status(
+            task_name="경매만료",
+            expected_status="[경매] 판매기간만료",
+            link_selector_key='ITEM_LIST.re_register_c_link',
+            link_type_flag='C',
+            empty_msg="해당 날짜에 만료된 아이템이 없습니다.",
+            task_params=task_params,
+        )
+
     def repair(self, task_params=None):
+        self._collect_and_reregister_by_status(
+            task_name="에러복구",
+            expected_status="[경매] 판매취소",
+            link_selector_key='ITEM_LIST.re_register_f_link',
+            link_type_flag='F',
+            empty_msg="해당 날짜에 취소된 아이템이 없습니다.",
+            task_params=task_params,
+        )
+
+    def get_pending_backup(self):
+        if not os.path.isfile(self.filePath):
+            return None, []
+        try:
+            with open(self.filePath, mode='r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                for uid, items in data.items():
+                    if isinstance(items, list) and len(items) > 0:
+                        return uid, list(items)
+        except Exception as e:
+            logging.error(f"백업 파일({self.filePath}) 읽기 오류: {e}")
+        return None, []
+
+    def clear_pending_backup(self):
+        if os.path.isfile(self.filePath):
+            try:
+                os.remove(self.filePath)
+                logging.info(f"{self.filePath} 임시 파일을 삭제했습니다.")
+            except Exception as e:
+                logging.error(f"{self.filePath} 임시 파일 삭제 중 오류 발생: {e}")
+
+    def resumeFromBackup(self, task_params=None):
+        backup_uid, backup_items = self.get_pending_backup()
+        if not backup_items:
+            logging.info("복구할 대기 중인 백업 항목이 없습니다.")
+            self.info_signal.emit("알림", "복구할 대기 중인 백업 항목이 없습니다.")
+            return
+
         if task_params is not None:
-            user_id = task_params.get('user_id', '')
+            user_id = task_params.get('user_id') or backup_uid or ''
             password = task_params.get('password', '')
-            error_date = task_params.get('error_date', '')
             price_change_str = task_params.get('price_change_str', '')
             period = task_params.get('period')
         else:
-            user_id = self.ui.inputID.get()
+            user_id = backup_uid or self.ui.inputID.get()
             password = self.ui.inputPassword.get()
-            error_date = self.ui.inputErrorDate.get()
             price_change_str = self.ui.inputChangePrice.get()
             period = self.ui.period_radio.get()
 
-        if not error_date:
-            self.error_signal.emit('오류', '오류 발생일을 입력해주세요.')
-            return
-
-        logging.info(f"--- 계정 [{user_id}] 에러복구 작업 시작 (대상: {error_date}) ---")
-        self.itemList.clear()
+        logging.info(f"--- 계정 [{user_id}] 백업 이어서 복구 시작 (대상: {len(backup_items)}건) ---")
+        self.itemList = list(backup_items)
         driver = self._initialize_driver()
         if not driver:
             return
@@ -482,56 +573,7 @@ class AuctionLogic(QObject):
             wait = self._login_and_navigate(driver, user_id, password)
             if not wait:
                 return
-
-            page_count = 1
-            max_pages = 100
-            while page_count <= max_pages:
-                try:
-                    item_rows = self._wait_and_find_elements(wait, 'ITEM_LIST.item_rows')
-                    if not item_rows:
-                        logging.info("페이지에 아이템이 없습니다. 수집을 종료합니다.")
-                        break
-                    for j in range(1, len(item_rows) + 1):
-                        biddingYn = self._wait_until(
-                            wait, EC.presence_of_element_located, 'ITEM_LIST.bidding_status', row=j
-                        )
-                        expireDate = self._wait_until(
-                            wait, EC.presence_of_element_located, 'ITEM_LIST.expire_date', row=j
-                        )
-                        expire_date_str = str(expireDate.get_attribute('innerHTML')).split(' ')[0]
-                        if str(biddingYn.get_attribute('innerHTML')) == "[경매] 판매취소" and expire_date_str == error_date:
-                            elm = self._wait_until(
-                                wait, EC.presence_of_element_located, 'ITEM_LIST.re_register_f_link', row=j
-                            )
-                            item_no = (
-                                str(elm.get_attribute('href'))
-                                .replace("javascript:showRegistAgain('", "")
-                                .replace("', 'F')", "")
-                            )
-                            if item_no not in self.itemList:
-                                self.itemList.append(item_no)
-                                logging.info(f"  > 판매취소 아이템 추가: {item_no}")
-                        elif expire_date_str < error_date:
-                            raise NoSuchElementException
-                except (NoSuchElementException, TimeoutException):
-                    logging.info("페이지 내 아이템 수집 완료.")
-                    break
-                try:
-                    self._wait_until(wait, EC.element_to_be_clickable, 'ITEM_LIST.next_page_button').click()
-                    time.sleep(1)
-                    page_count += 1
-                except (TimeoutException, NoSuchElementException):
-                    logging.info("더 이상 페이지가 없습니다.")
-                    break
-
-            if self.itemList:
-                logging.info(f"총 {len(self.itemList)}개 판매취소 아이템 재등록 시작.")
-                self.itemNoExclude(driver, user_id=user_id)
-                time.sleep(2)
-                self.itemReg(driver, price_change_str=price_change_str, period=period)
-            else:
-                logging.info("해당 날짜에 취소된 아이템이 없습니다.")
-                self.info_signal.emit("알림", f"계정 [{user_id}]에 해당 날짜에 취소된 아이템이 없습니다.")
+            self.itemReg(driver, price_change_str=price_change_str, period=period, user_id=user_id)
         finally:
             self._safe_quit_driver(driver)
 
@@ -577,8 +619,8 @@ class AuctionLogic(QObject):
             logging.error(f"아이템 {item_no} 낙찰 정보 확인 오류: {e}")
             return False
 
-    def itemReg(self, driver, price_change_str=None, period=None):
-        items_to_register = self.itemList
+    def itemReg(self, driver, price_change_str=None, period=None, user_id=None):
+        items_to_register = list(self.itemList)
         logging.info(f"아이템 재등록을 시작합니다 (대상: {len(items_to_register)}개)")
 
         if price_change_str is None:
@@ -594,6 +636,9 @@ class AuctionLogic(QObject):
         end_min = str(self.item_reg_options.get('end_min', '00'))
         shipping_type = str(self.item_reg_options.get('shipping_type', '2'))
         shipping_price = str(self.item_reg_options.get('shipping_price', '3000'))
+
+        succeeded = []
+        failed = []
 
         for item_no in items_to_register:
             try:
@@ -624,14 +669,28 @@ class AuctionLogic(QObject):
                     shipping_price
                 )
                 self._wait_until(wait, EC.element_to_be_clickable, 'ITEM_DETAIL.add_item_button').click()
+                succeeded.append(item_no)
                 logging.info(f"  > 아이템 재등록 성공: {item_no}")
             except Exception as e:
+                failed.append(item_no)
                 logging.error(f"아이템 {item_no} 재등록 중 오류 발생: {e}")
                 continue
 
-        if os.path.isfile(self.filePath):
-            try:
-                os.remove(self.filePath)
-                logging.info(f"{self.filePath} 임시 파일을 삭제했습니다.")
-            except Exception as e:
-                logging.error(f"{self.filePath} 임시 파일 삭제 중 오류 발생: {e}")
+        total_count = len(items_to_register)
+        summary_lines = [
+            f"총 {total_count}건 / 성공 {len(succeeded)}건 / 실패 {len(failed)}건"
+        ]
+        if failed:
+            preview = ", ".join(str(x) for x in failed[:10])
+            if len(failed) > 10:
+                preview += f" 외 {len(failed) - 10}건"
+            summary_lines.append(f"실패 상품번호: {preview}")
+            summary_lines.append("실패한 항목은 백업 파일에 유지되어 추후 이어서 복구할 수 있습니다.")
+        summary = "\n".join(summary_lines)
+        logging.info(f"아이템 재등록 완료 요약: {summary.replace(chr(10), ' | ')}")
+        self.info_signal.emit("작업 완료 요약", summary)
+
+        if failed:
+            self.fileWrite(failed, user_id=user_id)
+        else:
+            self.clear_pending_backup()

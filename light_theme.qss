@@ -16,6 +16,7 @@ QTabBar::tab:selected { color: #78c2ad; border-bottom: 2px solid #78c2ad; }
 QGroupBox { background-color: #FFFFFF; border: 1px solid #dee2e6; border-radius: 4px; margin-top: 10px; padding: 12px; }
 QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top center; padding: 2px 8px; color: #495057; font-weight: bold; }
 QLabel { color: #495057; font-weight: bold; background-color: transparent; }
+QLabel#statusLabel { color: #6c757d; font-weight: normal; font-size: 11px; padding: 2px 4px; background-color: transparent; }
 QLineEdit, QComboBox, QSpinBox { background-color: #FFFFFF; border: 1px solid #ced4da; border-radius: 3px; padding: 5px; min-height: 16px; color: #212529; }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid #78c2ad; }
 QSpinBox::up-button, QSpinBox::down-button { width: 0px; }
@@ -29,6 +30,11 @@ QRadioButton { spacing: 6px; color: #555; font-weight: normal; background-color:
 QRadioButton::indicator { width: 14px; height: 14px; border-radius: 7px; border: 2px solid #adb5bd; background-color: #FFFFFF; }
 QRadioButton::indicator:hover { border: 2px solid #78c2ad; }
 QRadioButton::indicator:checked { border: 2px solid #78c2ad; background-color: qradialgradient(cx:0.5, cy:0.5, radius: 0.4, fx:0.5, fy:0.5, stop:0.7 #78c2ad, stop:0.8 #FFFFFF); }
+QCheckBox { spacing: 8px; color: #495057; font-weight: normal; background-color: transparent; }
+QCheckBox::indicator { width: 15px; height: 15px; border-radius: 3px; border: 2px solid #adb5bd; background-color: #FFFFFF; }
+QCheckBox::indicator:hover { border: 2px solid #78c2ad; }
+QCheckBox::indicator:checked { border: 2px solid #78c2ad; background-color: #78c2ad; }
+QCheckBox::indicator:disabled { border: 2px solid #dee2e6; background-color: #e9ecef; }
 
 /* --- 버튼 스타일 수정 --- */
 QPushButton {

@@ -8,15 +8,16 @@ import requests
 import subprocess
 from packaging.version import parse as parse_version
 
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog, QSystemTrayIcon, QMenu
 from PySide6.QtCore import QObject, Signal, QThread, Slot, QTimer
-from PySide6.QtGui import QCursor, Qt
+from PySide6.QtGui import QCursor, Qt, QIcon, QAction
 
 # --- Local Imports ---
 from ui_pyside import AuctionAppUIPySide
 from logic import AuctionLogic
 from login_ui import LoginWindow
 import database as db
+import local_credentials as local_cred
 
 # --- Constants ---
 # TODO: 자동 업데이트를 위해 본인의 GitHub 저장소 경로로 반드시 수정하세요.
@@ -86,12 +87,42 @@ def run_updater(download_url):
             old_exe_path = f"{exe_path}.old"
             bat_path = os.path.join(exe_dir, "temp_updater.bat")
 
-            with requests.get(download_url, stream=True, timeout=30) as response:
-                response.raise_for_status()
-                with open(download_path, 'wb') as f:
-                    for chunk in response.iter_content(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
+            progress = QProgressDialog("새 버전을 다운로드하는 중입니다...", "취소", 0, 100)
+            progress.setWindowTitle("업데이트 다운로드")
+            progress.setWindowModality(Qt.ApplicationModal)
+            progress.setAutoClose(False)
+            progress.setAutoReset(False)
+            progress.setMinimumDuration(0)
+            progress.setValue(0)
+
+            try:
+                with requests.get(download_url, stream=True, timeout=30) as response:
+                    response.raise_for_status()
+                    total_size = int(response.headers.get('content-length', 0))
+                    if total_size <= 0:
+                        progress.setRange(0, 0)
+                    downloaded = 0
+                    with open(download_path, 'wb') as f:
+                        for chunk in response.iter_content(chunk_size=32768):
+                            if progress.wasCanceled():
+                                logging.info("사용자가 업데이트 다운로드를 취소했습니다.")
+                                break
+                            if chunk:
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                if total_size > 0:
+                                    pct = min(100, int(downloaded * 100 / total_size))
+                                    progress.setValue(pct)
+                                    progress.setLabelText(
+                                        f"새 버전을 다운로드하는 중입니다... ({downloaded / (1024 * 1024):.1f} / {total_size / (1024 * 1024):.1f} MB)"
+                                    )
+                                QApplication.processEvents()
+                if progress.wasCanceled():
+                    if os.path.exists(download_path):
+                        os.remove(download_path)
+                    return False
+            finally:
+                progress.close()
 
             if not os.path.exists(download_path) or os.path.getsize(download_path) == 0:
                 raise ValueError("다운로드된 업데이트 파일이 비어 있습니다.")
@@ -148,6 +179,7 @@ def run_updater(download_url):
                 logging.error(f"임시 업데이트 파일 정리 실패: {cleanup_err}")
         logging.error(f"업데이터 실행 실패: {e}")
         QMessageBox.critical(None, "업데이트 오류", f"업데이트를 시작할 수 없습니다: {e}")
+        return False
 
 class Worker(QObject):
     finished = Signal()
@@ -210,10 +242,18 @@ class MainController(QObject):
         self.app = app_instance
         self.user_id = user_id
         self.session_token = session_token
-        self.auction_accounts_data = auction_accounts 
+        self.auction_accounts_data = auction_accounts
 
         self.log_signal = QLogSignal()
         setup_logging(self.log_signal)
+
+        # 기존 DB에 남아있던 평문 옥션 비밀번호를 로컬 DPAPI 저장소로 자동 이관 후 DB에서 제거
+        migrated_ids = local_cred.migrate_from_db_accounts(self.auction_accounts_data)
+        for aid in migrated_ids:
+            db.clear_auction_account_password(self.user_id, aid)
+        if migrated_ids:
+            logging.info(f"{len(migrated_ids)}개 계정의 비밀번호를 로컬 암호화 저장소로 안전하게 이관했습니다.")
+        self._local_passwords = local_cred.load_all_passwords()
 
         self.config_path = ensure_config_file('config.ini')
         self.config = configparser.ConfigParser()
@@ -233,6 +273,7 @@ class MainController(QObject):
         
         self.ui.loop_interval_spinbox.setValue(config_data['loop_interval'])
         self.ui.div_loop_interval_spinbox.setValue(config_data['div_loop_interval'])
+        self.ui.load_settings_to_ui(config_data['browser_options'], config_data['item_reg_options'])
         self.log_signal.log_received.connect(self.ui.append_log)
         
         self.logic = AuctionLogic(
@@ -243,11 +284,17 @@ class MainController(QObject):
             item_reg_options=config_data['item_reg_options'],
         )
         self.current_theme = theme
+        self.thread = None
+        self.worker = None
         self._apply_theme(self.current_theme)
+        self._setup_tray()
         self._connect_signals()
 
         self.heartbeat_timer = QTimer(self)
         self.heartbeat_timer.timeout.connect(self._check_heartbeat)
+
+        self.status_timer = QTimer(self)
+        self.status_timer.timeout.connect(self._update_scheduler_status)
 
         logging.info(f"===== Auction Manager 시작됨 (사용자: {self.user_id}, 버전: {self.current_version}) =====")
 
@@ -256,6 +303,164 @@ class MainController(QObject):
         self.ui.activateWindow()
         self.ui.raise_()
         self.heartbeat_timer.start(30000)
+        self.status_timer.start(1000)
+        self._check_pending_backup_on_start()
+
+    def _setup_tray(self):
+        self.app.setQuitOnLastWindowClosed(False)
+        icon_path = 'img/icon.ico' if os.path.exists('img/icon.ico') else resource_path('img/icon.ico')
+        tray_icon_obj = QIcon(icon_path) if os.path.exists(icon_path) else qta.icon('fa5s.cogs')
+        self.tray_icon = QSystemTrayIcon(tray_icon_obj, self)
+        self.tray_icon.setToolTip("Auction Manager")
+
+        self.tray_menu = QMenu(self.ui)
+        show_action = QAction("창 열기", self)
+        stop_sched_action = QAction("스케줄러 중지", self)
+        quit_action = QAction("종료", self)
+
+        show_action.triggered.connect(self._restore_from_tray)
+        stop_sched_action.triggered.connect(self._stop_scheduler)
+        quit_action.triggered.connect(self.app.quit)
+
+        self.tray_menu.addAction(show_action)
+        self.tray_menu.addAction(stop_sched_action)
+        self.tray_menu.addSeparator()
+        self.tray_menu.addAction(quit_action)
+
+        self.tray_icon.setContextMenu(self.tray_menu)
+        self.tray_icon.activated.connect(self._on_tray_activated)
+        self.tray_icon.show()
+
+    def _minimize_to_tray(self):
+        self.ui.hide()
+        self.tray_icon.showMessage(
+            "Auction Manager",
+            "시스템 트레이로 최소화되었습니다. 트레이 아이콘을 더블클릭하면 다시 열립니다.",
+            QSystemTrayIcon.Information,
+            2500,
+        )
+
+    def _restore_from_tray(self):
+        self.ui.showNormal()
+        self.ui.activateWindow()
+        self.ui.raise_()
+
+    def _on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.DoubleClick:
+            self._restore_from_tray()
+
+    def _update_scheduler_status(self):
+        status = self.logic.get_scheduler_status()
+        if not status.get('running'):
+            self.ui.update_scheduler_status("스케줄러 대기 중")
+            return
+        mode = status.get('mode') or "동작"
+        next_run = status.get('next_run_time')
+        next_str = next_run.strftime('%H:%M:%S') if next_run else "-"
+        rem = status.get('remaining_seconds')
+        if rem is not None:
+            hrs, rem_sec = divmod(int(rem), 3600)
+            mins = rem_sec // 60
+            rem_str = f"{hrs}시간 {mins}분"
+        else:
+            rem_str = "-"
+        run_cnt = status.get('run_count', 0)
+        self.ui.update_scheduler_status(
+            f"{mode} 동작 중 · 다음 실행: {next_str} · 남은 시간: {rem_str} · 누적 {run_cnt}회"
+        )
+
+    def _refresh_backup_ui(self):
+        _, backup_items = self.logic.get_pending_backup()
+        self.ui.set_backup_available(bool(backup_items), len(backup_items))
+
+    def _check_pending_backup_on_start(self):
+        backup_uid, backup_items = self.logic.get_pending_backup()
+        self.ui.set_backup_available(bool(backup_items), len(backup_items))
+        if backup_uid and backup_items:
+            reply = QMessageBox.question(
+                self.ui,
+                "중단 작업 복구",
+                f"이전 실행 중 완료되지 않은 작업이 {len(backup_items)}건 남아 있습니다 (계정: {backup_uid}).\n"
+                "지금 바로 이어서 재등록하시겠습니까?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply == QMessageBox.Yes:
+                self._resume_from_backup()
+
+    def _resume_from_backup(self):
+        if not self.logic.validate_price_change():
+            return
+        backup_uid, backup_items = self.logic.get_pending_backup()
+        if not backup_uid or not backup_items:
+            self.ui.show_info_message("알림", "복구할 중단 작업 백업이 없습니다.")
+            self._refresh_backup_ui()
+            return
+        password = self._local_passwords.get(backup_uid) or self.ui.inputPassword.get()
+        if not password:
+            self.ui.show_error_message("비밀번호 필요", f"계정 '{backup_uid}'의 비밀번호를 입력하거나 계정을 다시 등록해주세요.")
+            return
+        if self._local_passwords.get(backup_uid) != password:
+            if local_cred.set_password(backup_uid, password):
+                self._local_passwords[backup_uid] = password
+        task_params = self._collect_task_params()
+        task_params['user_id'] = backup_uid
+        task_params['password'] = password
+        self._start_task(self.logic.resumeFromBackup, preset_task_params=task_params)
+
+    def _save_settings(self):
+        browser_dict, item_reg_dict = self.ui.get_settings_from_ui()
+        end_hour = item_reg_dict['end_hour']
+        end_min = item_reg_dict['end_min']
+        shipping_price = item_reg_dict['shipping_price']
+        chrome_ver = browser_dict['chrome_version_main']
+
+        if not (end_hour.isdigit() and 0 <= int(end_hour) <= 23):
+            self.ui.show_error_message("설정 오류", "경매 종료 시(Hour)는 00~23 사이 숫자여야 합니다.")
+            return
+        if not (end_min.isdigit() and 0 <= int(end_min) <= 59):
+            self.ui.show_error_message("설정 오류", "경매 종료 분(Min)은 00~59 사이 숫자여야 합니다.")
+            return
+        if not shipping_price.isdigit():
+            self.ui.show_error_message("설정 오류", "배송비는 숫자만 입력해야 합니다.")
+            return
+        if chrome_ver and (not chrome_ver.isdigit() or int(chrome_ver) <= 0):
+            self.ui.show_error_message("설정 오류", "Chrome 버전은 비워두거나 양수 정수로 입력해야 합니다.")
+            return
+
+        end_hour_fmt = f"{int(end_hour):02d}"
+        end_min_fmt = f"{int(end_min):02d}"
+
+        if not self.config.has_section('BROWSER'):
+            self.config.add_section('BROWSER')
+        if not self.config.has_section('ITEM_REG'):
+            self.config.add_section('ITEM_REG')
+
+        self.config.set('BROWSER', 'headless', 'true' if browser_dict['headless'] else 'false')
+        self.config.set('BROWSER', 'chrome_version_main', chrome_ver)
+        self.config.set('ITEM_REG', 'end_hour', end_hour_fmt)
+        self.config.set('ITEM_REG', 'end_min', end_min_fmt)
+        self.config.set('ITEM_REG', 'shipping_type', item_reg_dict['shipping_type'])
+        self.config.set('ITEM_REG', 'shipping_price', shipping_price)
+
+        with open(self.config_path, 'w', encoding='utf-8') as cf:
+            self.config.write(cf)
+
+        new_browser_opts = {
+            'headless': browser_dict['headless'],
+            'width': self.config.getint('BROWSER', 'window_width', fallback=1920),
+            'height': self.config.getint('BROWSER', 'window_height', fallback=1080),
+            'chrome_version_main': int(chrome_ver) if chrome_ver else None,
+        }
+        new_item_reg_opts = {
+            'end_hour': end_hour_fmt,
+            'end_min': end_min_fmt,
+            'shipping_type': item_reg_dict['shipping_type'],
+            'shipping_price': shipping_price,
+        }
+        self.logic.update_runtime_options(browser_options=new_browser_opts, item_reg_options=new_item_reg_opts)
+        logging.info("사용자 설정이 저장 및 반영되었습니다.")
+        self.ui.show_info_message("설정 저장", "설정이 저장되어 즉시 반영되었습니다.")
 
     def _check_heartbeat(self):
         is_valid = db.update_heartbeat(self.user_id, self.session_token)
@@ -279,10 +484,14 @@ class MainController(QObject):
         self.ui.re_reg_button.clicked.connect(lambda: self._start_task(self.logic.reReg, False))
         self.ui.expire_button.clicked.connect(lambda: self._start_task(self.logic.auctionExpire))
         self.ui.repair_button.clicked.connect(lambda: self._start_task(self.logic.repair))
+        self.ui.resume_backup_button.clicked.connect(self._resume_from_backup)
+        self.ui.save_settings_button.clicked.connect(self._save_settings)
         self.ui.loop_button.clicked.connect(lambda: self._start_scheduler(False))
         self.ui.div_loop_button.clicked.connect(lambda: self._start_scheduler(True))
         self.ui.stop_loop_button.clicked.connect(self._stop_scheduler)
         self.ui.title_bar.theme_button.clicked.connect(self._toggle_theme)
+        self.ui.title_bar.tray_button.clicked.connect(self._minimize_to_tray)
+        self.ui.title_bar.close_button.clicked.connect(self.app.quit)
         self.ui.add_to_list_button.clicked.connect(self._add_item_to_list)
         self.ui.clear_list_button.clicked.connect(self._clear_list)
         self.ui.add_db_button.clicked.connect(self._add_auction_account_db)
@@ -291,9 +500,9 @@ class MainController(QObject):
         self.app.aboutToQuit.connect(self._on_quit)
 
     def _on_id_selected(self, selected_id):
-        account = next((acc for acc in self.auction_accounts_data if acc['auction_id'] == selected_id), None)
-        if account and account.get('auction_password'):
-            self.ui.password_entry.setText(account['auction_password'])
+        saved_pw = self._local_passwords.get(selected_id)
+        if saved_pw:
+            self.ui.password_entry.setText(saved_pw)
         else:
             self.ui.password_entry.clear()
 
@@ -301,6 +510,16 @@ class MainController(QObject):
         logging.info("프로그램 종료 중... 스케줄러 정리 및 로그아웃을 처리합니다.")
         self.logic.stopScheduler()
         self.heartbeat_timer.stop()
+        self.status_timer.stop()
+        if self.thread is not None:
+            try:
+                if self.thread.isRunning():
+                    self.thread.quit()
+                    self.thread.wait(3000)
+            except RuntimeError:
+                pass
+        if hasattr(self, 'tray_icon'):
+            self.tray_icon.hide()
         db.logout(self.user_id, self.session_token)
 
     def _refresh_auction_id_list(self):
@@ -326,9 +545,15 @@ class MainController(QObject):
     def _add_auction_account_db(self):
         auction_id, auction_password = self.ui.get_new_account_info()
         if not auction_id: return
-        success, message = db.add_auction_account(self.user_id, auction_id, auction_password)
-        if success: self.ui.show_info_message("성공", message); self._refresh_auction_id_list()
-        else: self.ui.show_error_message("오류", message)
+        success, message = db.add_auction_account(self.user_id, auction_id)
+        if success:
+            if auction_password:
+                local_cred.set_password(auction_id, auction_password)
+                self._local_passwords[auction_id] = auction_password
+            self.ui.show_info_message("성공", message)
+            self._refresh_auction_id_list()
+        else:
+            self.ui.show_error_message("오류", message)
 
     def _delete_auction_account_db(self):
         selected_auction_id = self.ui.id_combo.currentText()
@@ -339,8 +564,13 @@ class MainController(QObject):
         reply = QMessageBox.question(self.ui, '삭제 확인', f"정말로 '{selected_auction_id}' 계정을 DB에서 영구적으로 삭제하시겠습니까?", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply == QMessageBox.Yes:
             success, message = db.delete_auction_account(account_db_id, self.user_id)
-            if success: self.ui.show_info_message("성공", message); self._refresh_auction_id_list()
-            else: self.ui.show_error_message("오류", message)
+            if success:
+                local_cred.delete_password(selected_auction_id)
+                self._local_passwords.pop(selected_auction_id, None)
+                self.ui.show_info_message("성공", message)
+                self._refresh_auction_id_list()
+            else:
+                self.ui.show_error_message("오류", message)
 
     def _change_password(self):
         old_pw, new_pw, _ = self.ui.get_password_change_info()
@@ -373,17 +603,20 @@ class MainController(QObject):
                 title_icon_color, primary_icon_color, secondary_icon_color, danger_icon_color, theme_icon = '#555555', '#78c2ad', '#495057', '#dc3545', 'fa5s.moon'
 
             self.ui.title_bar.icon_label.setPixmap(qta.icon('fa5s.cogs', color=title_icon_color).pixmap(14, 14))
+            self.ui.title_bar.tray_button.setIcon(qta.icon('fa5s.compress-arrows-alt', color=title_icon_color))
             self.ui.title_bar.minimize_button.setIcon(qta.icon('fa5s.window-minimize', color=title_icon_color))
             self.ui.title_bar.close_button.setIcon(qta.icon('fa5s.times', color=title_icon_color))
             self.ui.title_bar.theme_button.setIcon(qta.icon(theme_icon, color=title_icon_color))
             
             self.ui.loop_button.setIcon(qta.icon('fa5s.play', color=primary_icon_color, color_off=primary_icon_color))
             self.ui.div_loop_button.setIcon(qta.icon('fa5s.play-circle', color=primary_icon_color, color_off=primary_icon_color))
+            self.ui.save_settings_button.setIcon(qta.icon('fa5s.save', color=primary_icon_color, color_off=primary_icon_color))
             self.ui.stop_loop_button.setIcon(qta.icon('fa5s.stop-circle', color=danger_icon_color, color_off=danger_icon_color))
 
             self.ui.re_reg_button.setIcon(qta.icon('fa5s.redo-alt', color=secondary_icon_color, color_off=secondary_icon_color))
             self.ui.expire_button.setIcon(qta.icon('fa5s.calendar-times', color=secondary_icon_color, color_off=secondary_icon_color))
             self.ui.repair_button.setIcon(qta.icon('fa5s.tools', color=secondary_icon_color, color_off=secondary_icon_color))
+            self.ui.resume_backup_button.setIcon(qta.icon('fa5s.history', color=secondary_icon_color, color_off=secondary_icon_color))
             self.ui.add_to_list_button.setIcon(qta.icon('fa5s.plus-square', color=secondary_icon_color, color_off=secondary_icon_color))
             self.ui.clear_list_button.setIcon(qta.icon('fa5s.trash-alt', color=secondary_icon_color, color_off=secondary_icon_color))
             self.ui.add_db_button.setIcon(qta.icon('fa5s.database', color=secondary_icon_color, color_off=secondary_icon_color))
@@ -411,10 +644,15 @@ class MainController(QObject):
             self.ui.show_error_message("경고", "작업 대상 계정을 먼저 목록에 추가해주세요.")
             return
 
-        pw_map = {acc['auction_id']: acc.get('auction_password', '') for acc in self.auction_accounts_data}
         fallback_pw = self.ui.inputPassword.get()
+        selected_id = self.ui.inputID.get()
+        if selected_id and selected_id != 'ID를 선택하세요' and fallback_pw:
+            if self._local_passwords.get(selected_id) != fallback_pw:
+                if local_cred.set_password(selected_id, fallback_pw):
+                    self._local_passwords[selected_id] = fallback_pw
+
         accounts = [
-            {'auction_id': aid, 'auction_password': pw_map.get(aid) or fallback_pw}
+            {'auction_id': aid, 'auction_password': self._local_passwords.get(aid) or fallback_pw}
             for aid in account_ids
         ]
         task_params = self._collect_task_params()
@@ -428,14 +666,17 @@ class MainController(QObject):
     def _stop_scheduler(self):
         self.logic.stopScheduler()
 
-    def _start_task(self, logic_func, *args, **kwargs):
+    def _start_task(self, logic_func, *args, preset_task_params=None, **kwargs):
         if not self.logic.validate_price_change():
             return
 
-        task_params = self._collect_task_params()
+        task_params = preset_task_params if preset_task_params is not None else self._collect_task_params()
         if not task_params['user_id'] or task_params['user_id'] == 'ID를 선택하세요':
             self.ui.show_error_message("선택 오류", "작업할 옥션 계정을 선택해주세요.")
             return
+        if task_params['password'] and self._local_passwords.get(task_params['user_id']) != task_params['password']:
+            if local_cred.set_password(task_params['user_id'], task_params['password']):
+                self._local_passwords[task_params['user_id']] = task_params['password']
         kwargs['task_params'] = task_params
 
         self.ui.set_controls_enabled(False)
@@ -450,11 +691,18 @@ class MainController(QObject):
     @Slot()
     def _task_finished(self):
         self.ui.set_controls_enabled(True)
+        if self.logic.get_scheduler_status().get('running'):
+            self.ui.set_scheduler_running(True)
         self.app.restoreOverrideCursor()
-        self.worker.deleteLater()
-        self.thread.quit()
-        self.thread.wait()
-        self.thread.deleteLater()
+        self._refresh_backup_ui()
+        if self.worker is not None:
+            self.worker.deleteLater()
+            self.worker = None
+        if self.thread is not None:
+            self.thread.quit()
+            self.thread.wait()
+            self.thread.deleteLater()
+            self.thread = None
 
 class MainApplication:
     def __init__(self):
@@ -483,8 +731,8 @@ class MainApplication:
                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No
                     )
                     if reply == QMessageBox.Yes:
-                        run_updater(update_info['url'])
-                        return # 업데이터가 앱을 재시작하므로 여기서 종료
+                        if run_updater(update_info['url']) is not False:
+                            return # 업데이터가 앱을 재시작하므로 여기서 종료
             except Exception as e:
                 logging.error(f"업데이트 확인 중 오류 발생: {e}")
                 QMessageBox.warning(None, "업데이트 확인 오류", f"업데이트를 확인하는 중 문제가 발생했습니다: {e}")

@@ -18,6 +18,7 @@ QTabBar::tab:selected { color: #89DDFF; border-bottom: 2px solid #89DDFF; }
 QGroupBox { background-color: #263238; border: 1px solid #304048; border-radius: 4px; margin-top: 10px; padding: 12px; }
 QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top center; padding: 2px 8px; color: #718899; font-weight: bold; }
 QLabel { color: #A6ACCD; font-weight: bold; background-color: transparent; }
+QLabel#statusLabel { color: #718899; font-weight: normal; font-size: 11px; padding: 2px 4px; background-color: transparent; }
 QLineEdit, QComboBox, QSpinBox {
     background-color: #263238;
     border: 1px solid #546E7A;
@@ -55,6 +56,15 @@ QRadioButton::indicator:checked {
     border: 2px solid #89DDFF;
     background-color: qradialgradient(cx:0.5, cy:0.5, radius: 0.4, fx:0.5, fy:0.5, stop:0.7 #89DDFF, stop:0.8 #263238);
 }
+
+QCheckBox { spacing: 8px; color: #C3CEE3; font-weight: normal; background-color: transparent; }
+QCheckBox::indicator {
+    width: 15px; height: 15px; border-radius: 3px;
+    border: 2px solid #546E7A; background-color: #263238;
+}
+QCheckBox::indicator:hover { border: 2px solid #89DDFF; }
+QCheckBox::indicator:checked { border: 2px solid #89DDFF; background-color: #89DDFF; }
+QCheckBox::indicator:disabled { border: 2px solid #304048; background-color: #1A2228; }
 
 /* --- 버튼 스타일 추가 --- */
 QPushButton {
