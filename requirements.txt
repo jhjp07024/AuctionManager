@@ -1,0 +1,11 @@
+PySide6
+qtawesome
+undetected-chromedriver
+APScheduler
+selenium
+requests
+packaging
+PyMySQL
+werkzeug
+psutil
+pyinstaller

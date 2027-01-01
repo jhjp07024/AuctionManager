@@ -1,0 +1,71 @@
+/* light_theme.qss */
+
+#centralWidget { background-color: #F8F9FA; border-radius: 8px; }
+CustomTitleBar { background-color: #F8F9FA; border-top-left-radius: 8px; border-top-right-radius: 8px; }
+QLabel#titleLabel { color: #555; font-weight: bold; }
+QPushButton#controlButton { background: transparent; border: none; }
+QPushButton#controlButton:hover { background: #e9ecef; }
+QPushButton#closeButton { background: transparent; border: none; }
+QPushButton#closeButton:hover { background: #E81123; }
+QTabWidget::pane { border-top: 1px solid #dee2e6; }
+QTabBar::tab {
+    background: #F8F9FA; color: #555; font-weight: bold;
+    padding: 10px 18px; border: 1px solid transparent;
+}
+QTabBar::tab:selected { color: #78c2ad; border-bottom: 2px solid #78c2ad; }
+QGroupBox { background-color: #FFFFFF; border: 1px solid #dee2e6; border-radius: 4px; margin-top: 10px; padding: 12px; }
+QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top center; padding: 2px 8px; color: #495057; font-weight: bold; }
+QLabel { color: #495057; font-weight: bold; background-color: transparent; }
+QLineEdit, QComboBox, QSpinBox { background-color: #FFFFFF; border: 1px solid #ced4da; border-radius: 3px; padding: 5px; min-height: 16px; color: #212529; }
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid #78c2ad; }
+QSpinBox::up-button, QSpinBox::down-button { width: 0px; }
+QListWidget { border: 1px solid #ced4da; border-radius: 3px; background-color: #FFFFFF; padding: 2px; }
+QListWidget::item { color: #212529; }
+QListWidget::item:selected { background-color: #78c2ad; color: #FFFFFF; border-radius: 3px; }
+QTextEdit { background-color: #FFFFFF; color: #212529; border: 1px solid #ced4da; border-radius: 4px; font-family: Consolas, monospace; font-size: 12px; }
+QProgressBar { border: none; border-radius: 2px; background-color: #e9ecef; text-align: center; height: 6px; }
+QProgressBar::chunk { background-color: #78c2ad; border-radius: 2px; }
+QRadioButton { spacing: 6px; color: #555; font-weight: normal; background-color: transparent; }
+QRadioButton::indicator { width: 14px; height: 14px; border-radius: 7px; border: 2px solid #adb5bd; background-color: #FFFFFF; }
+QRadioButton::indicator:hover { border: 2px solid #78c2ad; }
+QRadioButton::indicator:checked { border: 2px solid #78c2ad; background-color: qradialgradient(cx:0.5, cy:0.5, radius: 0.4, fx:0.5, fy:0.5, stop:0.7 #78c2ad, stop:0.8 #FFFFFF); }
+
+/* --- 버튼 스타일 수정 --- */
+QPushButton {
+    font-weight: bold; padding: 8px 12px; text-align: center;
+    min-height: 20px; border-radius: 3px;
+    background-color: transparent;
+    color: #495057;
+    border: 1px solid #adb5bd;
+}
+QPushButton:hover {
+    background-color: #e9ecef;
+    color: #212529;
+}
+
+/* 강조 버튼 (연속 동작 시작 등) */
+QPushButton#primary {
+    background-color: transparent;
+    color: #78c2ad;
+    border: 1px solid #78c2ad;
+}
+QPushButton#primary:hover {
+    background-color: #78c2ad;
+    color: #FFFFFF;
+}
+
+/* 위험/중지 버튼 (스케줄러 중지 등) */
+QPushButton#danger {
+    background-color: transparent;
+    color: #dc3545;
+    border: 1px solid #dc3545;
+}
+QPushButton#danger:hover {
+    background-color: #dc3545;
+    color: #FFFFFF;
+}
+QPushButton:disabled, QPushButton#primary:disabled, QPushButton#danger:disabled {
+    background-color: #e9ecef;
+    color: #adb5bd;
+    border: 1px solid #dee2e6;
+}

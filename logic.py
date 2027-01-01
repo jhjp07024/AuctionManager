@@ -1,0 +1,637 @@
+# logic.py
+
+import json
+import logging
+import os
+import tempfile
+import time
+from datetime import datetime
+
+import undetected_chromedriver as uc
+from apscheduler.schedulers.background import BackgroundScheduler
+from PySide6.QtCore import QObject, Signal
+from selenium.common.exceptions import (
+    NoSuchElementException,
+    StaleElementReferenceException,
+    TimeoutException,
+)
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import Select
+from selenium.webdriver.support.wait import WebDriverWait
+
+
+class AuctionLogic(QObject):
+    error_signal = Signal(str, str)
+    info_signal = Signal(str, str)
+    scheduler_state_changed = Signal(bool)
+
+    def __init__(self, ui, file_path, selectors, browser_options, item_reg_options=None):
+        super().__init__()
+        self.ui = ui
+        self.itemList = []
+        self.filePath = self._resolve_file_path(file_path)
+        self.selectors = selectors
+        self.browser_options = browser_options
+        default_item_reg_options = {
+            'end_hour': '00',
+            'end_min': '00',
+            'shipping_type': '2',
+            'shipping_price': '3000',
+        }
+        if item_reg_options:
+            default_item_reg_options.update(item_reg_options)
+        self.item_reg_options = default_item_reg_options
+        self.loopStartDay = None
+        self.sched = BackgroundScheduler(daemon=True)
+
+    @staticmethod
+    def _resolve_file_path(file_path):
+        fallback_path = os.path.join(tempfile.gettempdir(), 'auction_item_list.txt')
+        if not file_path or not str(file_path).strip():
+            return fallback_path
+        parent_dir = os.path.dirname(os.path.abspath(file_path))
+        if not os.path.isdir(parent_dir):
+            logging.warning(
+                f"임시 파일 경로 '{file_path}'의 상위 디렉터리가 존재하지 않아 기본 임시 경로({fallback_path})로 대체합니다."
+            )
+            return fallback_path
+        return file_path
+
+    def _get_by_value(self, key, **kwargs):
+        raw_selector = self.selectors.get(key)
+        if not raw_selector:
+            raise ValueError(f"'{key}'에 해당하는 선택자를 selectors.ini 파일에서 찾을 수 없습니다.")
+        selector_str = raw_selector.format(**kwargs)
+        sel_type, sel_value = selector_str.split(':', 1)
+        if sel_type == 'css':
+            return (By.CSS_SELECTOR, sel_value)
+        elif sel_type == 'xpath':
+            return (By.XPATH, sel_value)
+        elif sel_type == 'id':
+            return (By.ID, sel_value)
+        else:
+            raise ValueError(f"지원하지 않는 선택자 타입: {sel_type}")
+
+    def _wait_until(self, wait, condition, key, **kwargs):
+        by, value = self._get_by_value(key, **kwargs)
+        return wait.until(condition((by, value)))
+
+    def _wait_and_find_elements(self, wait, key, **kwargs):
+        by, value = self._get_by_value(key, **kwargs)
+        try:
+            return wait.until(EC.presence_of_all_elements_located((by, value)))
+        except TimeoutException:
+            return []
+
+    @staticmethod
+    def _safe_quit_driver(driver):
+        if driver is None:
+            return
+        try:
+            driver.quit()
+            logging.info("WebDriver를 정상적으로 종료했습니다.")
+        except Exception as e:
+            logging.error(f"WebDriver 종료 중 예외 발생 (무시됨): {e}")
+
+    def validate_price_change(self):
+        """가격 변경액 입력값의 유효성을 검사합니다."""
+        price_change_str = self.ui.inputChangePrice.get()
+        if price_change_str:
+            try:
+                int(price_change_str)
+            except ValueError:
+                self.error_signal.emit("입력 오류", "가격 변경액은 숫자만 입력해야 합니다.")
+                logging.error(f"잘못된 가격 변경액 입력: {price_change_str}")
+                return False
+        return True
+
+    def loopStart(self, interval=None, accounts=None, task_params=None):
+        if interval is None:
+            interval = self.ui.get_loop_interval()
+        account_list = list(accounts) if accounts is not None else []
+        base_task_params = (
+            dict(task_params)
+            if task_params is not None
+            else {
+                'price_change_str': self.ui.inputChangePrice.get(),
+                'period': self.ui.period_radio.get(),
+            }
+        )
+        logging.info(f"===== '연속 동작' 스케줄링 시작 요청 (간격: {interval}분) =====")
+        self.loopStartDay = datetime.now()
+        if self.sched.running:
+            self.sched.shutdown(wait=False)
+            logging.warning("기존 스케줄러를 종료합니다.")
+        self.sched = BackgroundScheduler(daemon=True)
+        self.sched.add_job(
+            self.loopJob,
+            'interval',
+            minutes=interval,
+            id='loop_job',
+            next_run_time=datetime.now(),
+            max_instances=1,
+            coalesce=True,
+            args=[account_list, base_task_params],
+        )
+        self.sched.start()
+        self.scheduler_state_changed.emit(True)
+        logging.info(f"스케줄러 시작됨: {interval}분 간격으로 '연속 동작' 작업을 반복합니다.")
+        self.info_signal.emit("스케줄러 시작", f"연속 동작 스케줄러가 시작되었습니다.\n({interval}분 간격 반복)")
+
+    def divLoopStart(self, interval=None, accounts=None, task_params=None):
+        if interval is None:
+            interval = self.ui.get_div_loop_interval()
+        account_list = list(accounts) if accounts is not None else []
+        base_task_params = (
+            dict(task_params)
+            if task_params is not None
+            else {
+                'price_change_str': self.ui.inputChangePrice.get(),
+                'period': self.ui.period_radio.get(),
+            }
+        )
+        logging.info(f"===== '분할 동작' 스케줄링 시작 요청 (간격: {interval}분) =====")
+        self.loopStartDay = datetime.now()
+        if self.sched.running:
+            self.sched.shutdown(wait=False)
+            logging.warning("기존 스케줄러를 종료합니다.")
+        self.sched = BackgroundScheduler(daemon=True)
+        self.sched.add_job(
+            self.divLoopJob,
+            'interval',
+            minutes=interval,
+            id='div_loop_job',
+            next_run_time=datetime.now(),
+            max_instances=1,
+            coalesce=True,
+            args=[account_list, base_task_params],
+        )
+        self.sched.start()
+        self.scheduler_state_changed.emit(True)
+        logging.info(f"스케줄러 시작됨: {interval}분 간격으로 '분할 동작' 작업을 반복합니다.")
+        self.info_signal.emit("스케줄러 시작", f"분할 동작 스케줄러가 시작되었습니다.\n({interval}분 간격 반복)")
+
+    def stopScheduler(self):
+        if self.sched and self.sched.running:
+            self.sched.shutdown(wait=False)
+            self.scheduler_state_changed.emit(False)
+            logging.info("스케줄러가 중지되었습니다.")
+
+    def divLoopJob(self, accounts=None, task_params=None):
+        diff = datetime.now() - self.loopStartDay
+        if diff.days > 0:
+            if self.sched.running:
+                self.sched.shutdown(wait=False)
+            self.scheduler_state_changed.emit(False)
+            logging.warning("작업 시작일로부터 24시간이 경과하여 스케줄러를 영구적으로 중지합니다.")
+            self.info_signal.emit("스케줄러 종료", "24시간이 경과하여 분할 동작 스케줄러가 자동으로 종료되었습니다.")
+            return
+        if not accounts:
+            logging.warning("작업 대상 계정이 없어 분할 동작을 건너뜁니다.")
+            return
+        base_params = dict(task_params) if task_params is not None else {}
+        for account in accounts:
+            job_params = dict(base_params)
+            job_params['user_id'] = account.get('auction_id', '')
+            job_params['password'] = account.get('auction_password', '')
+            self.reReg(div_loop=True, task_params=job_params)
+
+    def loopJob(self, accounts=None, task_params=None):
+        diff = datetime.now() - self.loopStartDay
+        if diff.days > 0:
+            if self.sched.running:
+                self.sched.shutdown(wait=False)
+            self.scheduler_state_changed.emit(False)
+            logging.warning("작업 시작일로부터 24시간이 경과하여 스케줄러를 영구적으로 중지합니다.")
+            self.info_signal.emit("스케줄러 종료", "24시간이 경과하여 연속 동작 스케줄러가 자동으로 종료되었습니다.")
+            return
+        if not accounts:
+            logging.warning("작업 대상 계정이 없어 연속 동작을 건너뜁니다.")
+            return
+        base_params = dict(task_params) if task_params is not None else {}
+        for account in accounts:
+            job_params = dict(base_params)
+            job_params['user_id'] = account.get('auction_id', '')
+            job_params['password'] = account.get('auction_password', '')
+            self.reReg(div_loop=False, task_params=job_params)
+
+    def _initialize_driver(self):
+        """
+        undetected_chromedriver를 사용하여 봇 탐지를 우회하는 WebDriver를 초기화합니다.
+        """
+        try:
+            logging.info("Undetected WebDriver 초기화를 시작합니다...")
+            options = uc.ChromeOptions()
+            options.add_argument('--disable-popup-blocking')
+
+            if self.browser_options['headless']:
+                options.add_argument('--headless')
+                options.add_argument(f"--window-size={self.browser_options['width']},{self.browser_options['height']}")
+                options.add_argument("--disable-gpu")
+            else:
+                options.add_argument('--start-maximized')
+
+            chrome_kwargs = {'options': options, 'use_subprocess': True}
+            chrome_version_main = self.browser_options.get('chrome_version_main')
+            if (
+                not isinstance(chrome_version_main, bool)
+                and isinstance(chrome_version_main, int)
+                and chrome_version_main > 0
+            ):
+                chrome_kwargs['version_main'] = chrome_version_main
+
+            driver = uc.Chrome(**chrome_kwargs)
+
+            # 소멸자(destructor)를 덮어써서 가비지 컬렉션 시 quit()이 중복 호출되는 것을 방지
+            def do_nothing():
+                pass
+
+            driver.__del__ = do_nothing
+
+            logging.info("Undetected WebDriver가 성공적으로 초기화되었습니다.")
+            return driver
+        except Exception as e:
+            logging.error(f"WebDriver 초기화 실패: {e}")
+            self.error_signal.emit("WebDriver 오류", f"WebDriver를 시작하는 중 오류가 발생했습니다.\n\n{e}")
+            return None
+
+    def _login_and_navigate(self, driver, user_id, password):
+        wait = WebDriverWait(driver, 15)
+        try:
+            driver.get('https://signin.auction.co.kr/Authenticate/MobileLogin.aspx')
+            self._wait_until(wait, EC.presence_of_element_located, 'LOGIN.id_input').send_keys(user_id)
+            self._wait_until(wait, EC.presence_of_element_located, 'LOGIN.password_input').send_keys(password)
+            self._wait_until(wait, EC.element_to_be_clickable, 'LOGIN.login_button').click()
+            self._wait_until(wait, EC.element_to_be_clickable, 'NAVIGATION.sell_plus_link').click()
+            driver.get('http://sell3.auction.co.kr/SellBasic/SellbasicDefault.aspx')
+            if len(driver.window_handles) > 1:
+                driver.switch_to.window(driver.window_handles[1])
+                driver.close()
+            driver.switch_to.window(driver.window_handles[0])
+            iframe1 = self._wait_until(wait, EC.presence_of_element_located, 'NAVIGATION.main_iframe')
+            driver.switch_to.frame(iframe1)
+            iframe2 = self._wait_until(wait, EC.presence_of_element_located, 'NAVIGATION.item_list_iframe')
+            driver.switch_to.frame(iframe2)
+            return wait
+        except TimeoutException as e:
+            error_msg = f"로그인 중 페이지 로딩 시간이 초과되었습니다.\n계정({user_id}) 정보를 확인해주세요."
+            logging.error(f"계정 [{user_id}] 로그인 실패: {e}")
+            self.error_signal.emit("로그인 오류", error_msg)
+            return None
+
+    def reReg(self, div_loop=False, task_params=None):
+        if task_params is not None:
+            user_id = task_params.get('user_id', '')
+            password = task_params.get('password', '')
+            price_change_str = task_params.get('price_change_str', '')
+            period = task_params.get('period')
+        else:
+            user_id = self.ui.inputID.get()
+            password = self.ui.inputPassword.get()
+            price_change_str = self.ui.inputChangePrice.get()
+            period = self.ui.period_radio.get()
+
+        logging.info(f"--- 계정 [{user_id}] 재등록 작업 시작 (분할: {div_loop}) ---")
+        self.itemList.clear()
+        driver = self._initialize_driver()
+        if not driver:
+            return
+
+        try:
+            wait = self._login_and_navigate(driver, user_id, password)
+            if not wait:
+                return
+
+            page_count = 1
+            max_pages = 100
+            max_stale_retries = 3
+            stale_retries = 0
+
+            while page_count <= max_pages:
+                logging.info(f"페이지 {page_count}에서 아이템 수집 중...")
+                try:
+                    item_rows = self._wait_and_find_elements(wait, 'ITEM_LIST.item_rows')
+                    if not item_rows:
+                        logging.info("페이지에 아이템이 없습니다. 수집을 종료합니다.")
+                        break
+
+                    for item_row in item_rows:
+                        try:
+                            bidding_status_elem = item_row.find_element(By.CSS_SELECTOR, "td.situation > strong")
+                            if bidding_status_elem.text == "[경매] 입찰중":
+                                stop_selling_link = item_row.find_element(By.XPATH, ".//td[4]/div/a[1]")
+                                item_no = (
+                                    str(stop_selling_link.get_attribute('href'))
+                                    .replace("javascript:StopSellingAuction('", "")
+                                    .replace("', 'N')", "")
+                                )
+                                if item_no not in self.itemList:
+                                    self.itemList.append(item_no)
+                                    logging.info(f"  > 아이템 추가: {item_no}")
+                        except NoSuchElementException:
+                            logging.warning("아이템 행의 구조가 예상과 다릅니다. 해당 행을 건너뜁니다.")
+                            continue
+
+                    stale_retries = 0
+
+                    if div_loop and (len(self.itemList) >= 10):
+                        logging.info("분할 동작: 아이템 10개 수집 완료.")
+                        break
+
+                    try:
+                        self._wait_until(wait, EC.element_to_be_clickable, 'ITEM_LIST.next_page_button').click()
+                        time.sleep(1)
+                        page_count += 1
+                    except (TimeoutException, NoSuchElementException):
+                        logging.info("더 이상 페이지가 없습니다. 수집을 종료합니다.")
+                        break
+
+                except StaleElementReferenceException:
+                    stale_retries += 1
+                    if stale_retries > max_stale_retries:
+                        logging.error(
+                            f"페이지 {page_count}에서 Stale 에러가 {max_stale_retries}회 초과 발생하여 수집을 중단합니다."
+                        )
+                        break
+                    logging.warning(
+                        f"Stale 에러 발생 ({stale_retries}/{max_stale_retries}), 현재 페이지 아이템 수집을 재시도합니다."
+                    )
+                    time.sleep(1)
+                    continue
+                except (NoSuchElementException, TimeoutException) as e:
+                    logging.error(f"페이지 처리 중 예상치 못한 오류 발생: {e}. 수집을 종료합니다.")
+                    break
+
+            if self.itemList:
+                logging.info(f"총 {len(self.itemList)}개 아이템 취소/재등록 시작.")
+                self.auctionCancel(driver, user_id=user_id)
+                time.sleep(2)
+                self.itemReg(driver, price_change_str=price_change_str, period=period)
+            else:
+                logging.info(f"계정 [{user_id}]에 재등록할 아이템이 없습니다.")
+        finally:
+            self._safe_quit_driver(driver)
+
+    def auctionExpire(self, task_params=None):
+        if task_params is not None:
+            user_id = task_params.get('user_id', '')
+            password = task_params.get('password', '')
+            error_date = task_params.get('error_date', '')
+            price_change_str = task_params.get('price_change_str', '')
+            period = task_params.get('period')
+        else:
+            user_id = self.ui.inputID.get()
+            password = self.ui.inputPassword.get()
+            error_date = self.ui.inputErrorDate.get()
+            price_change_str = self.ui.inputChangePrice.get()
+            period = self.ui.period_radio.get()
+
+        if not error_date:
+            self.error_signal.emit('오류', '오류 발생일을 입력해주세요.')
+            return
+
+        logging.info(f"--- 계정 [{user_id}] 경매만료 작업 시작 (대상: {error_date}) ---")
+        self.itemList.clear()
+        driver = self._initialize_driver()
+        if not driver:
+            return
+
+        try:
+            wait = self._login_and_navigate(driver, user_id, password)
+            if not wait:
+                return
+
+            page_count = 1
+            max_pages = 100
+            while page_count <= max_pages:
+                try:
+                    item_rows = self._wait_and_find_elements(wait, 'ITEM_LIST.item_rows')
+                    if not item_rows:
+                        logging.info("페이지에 아이템이 없습니다. 수집을 종료합니다.")
+                        break
+                    for j in range(1, len(item_rows) + 1):
+                        biddingYn = self._wait_until(
+                            wait, EC.presence_of_element_located, 'ITEM_LIST.bidding_status', row=j
+                        )
+                        expireDate = self._wait_until(
+                            wait, EC.presence_of_element_located, 'ITEM_LIST.expire_date', row=j
+                        )
+                        expire_date_str = str(expireDate.get_attribute('innerHTML')).split(' ')[0]
+                        if str(biddingYn.get_attribute('innerHTML')) == "[경매] 판매기간만료" and expire_date_str == error_date:
+                            elm = self._wait_until(
+                                wait, EC.presence_of_element_located, 'ITEM_LIST.re_register_c_link', row=j
+                            )
+                            item_no = (
+                                str(elm.get_attribute('href'))
+                                .replace("javascript:showRegistAgain('", "")
+                                .replace("', 'C')", "")
+                            )
+                            if item_no not in self.itemList:
+                                self.itemList.append(item_no)
+                                logging.info(f"  > 만료 아이템 추가: {item_no}")
+                        elif expire_date_str < error_date:
+                            raise NoSuchElementException
+                except (NoSuchElementException, TimeoutException):
+                    logging.info("페이지 내 아이템 수집 완료.")
+                    break
+                try:
+                    self._wait_until(wait, EC.element_to_be_clickable, 'ITEM_LIST.next_page_button').click()
+                    time.sleep(1)
+                    page_count += 1
+                except (TimeoutException, NoSuchElementException):
+                    logging.info("더 이상 페이지가 없습니다.")
+                    break
+
+            if self.itemList:
+                logging.info(f"총 {len(self.itemList)}개 만료 아이템 재등록 시작.")
+                self.itemNoExclude(driver, user_id=user_id)
+                time.sleep(2)
+                self.itemReg(driver, price_change_str=price_change_str, period=period)
+            else:
+                logging.info("해당 날짜에 만료된 아이템이 없습니다.")
+                self.info_signal.emit("알림", f"계정 [{user_id}]에 해당 날짜에 만료된 아이템이 없습니다.")
+        finally:
+            self._safe_quit_driver(driver)
+
+    def repair(self, task_params=None):
+        if task_params is not None:
+            user_id = task_params.get('user_id', '')
+            password = task_params.get('password', '')
+            error_date = task_params.get('error_date', '')
+            price_change_str = task_params.get('price_change_str', '')
+            period = task_params.get('period')
+        else:
+            user_id = self.ui.inputID.get()
+            password = self.ui.inputPassword.get()
+            error_date = self.ui.inputErrorDate.get()
+            price_change_str = self.ui.inputChangePrice.get()
+            period = self.ui.period_radio.get()
+
+        if not error_date:
+            self.error_signal.emit('오류', '오류 발생일을 입력해주세요.')
+            return
+
+        logging.info(f"--- 계정 [{user_id}] 에러복구 작업 시작 (대상: {error_date}) ---")
+        self.itemList.clear()
+        driver = self._initialize_driver()
+        if not driver:
+            return
+
+        try:
+            wait = self._login_and_navigate(driver, user_id, password)
+            if not wait:
+                return
+
+            page_count = 1
+            max_pages = 100
+            while page_count <= max_pages:
+                try:
+                    item_rows = self._wait_and_find_elements(wait, 'ITEM_LIST.item_rows')
+                    if not item_rows:
+                        logging.info("페이지에 아이템이 없습니다. 수집을 종료합니다.")
+                        break
+                    for j in range(1, len(item_rows) + 1):
+                        biddingYn = self._wait_until(
+                            wait, EC.presence_of_element_located, 'ITEM_LIST.bidding_status', row=j
+                        )
+                        expireDate = self._wait_until(
+                            wait, EC.presence_of_element_located, 'ITEM_LIST.expire_date', row=j
+                        )
+                        expire_date_str = str(expireDate.get_attribute('innerHTML')).split(' ')[0]
+                        if str(biddingYn.get_attribute('innerHTML')) == "[경매] 판매취소" and expire_date_str == error_date:
+                            elm = self._wait_until(
+                                wait, EC.presence_of_element_located, 'ITEM_LIST.re_register_f_link', row=j
+                            )
+                            item_no = (
+                                str(elm.get_attribute('href'))
+                                .replace("javascript:showRegistAgain('", "")
+                                .replace("', 'F')", "")
+                            )
+                            if item_no not in self.itemList:
+                                self.itemList.append(item_no)
+                                logging.info(f"  > 판매취소 아이템 추가: {item_no}")
+                        elif expire_date_str < error_date:
+                            raise NoSuchElementException
+                except (NoSuchElementException, TimeoutException):
+                    logging.info("페이지 내 아이템 수집 완료.")
+                    break
+                try:
+                    self._wait_until(wait, EC.element_to_be_clickable, 'ITEM_LIST.next_page_button').click()
+                    time.sleep(1)
+                    page_count += 1
+                except (TimeoutException, NoSuchElementException):
+                    logging.info("더 이상 페이지가 없습니다.")
+                    break
+
+            if self.itemList:
+                logging.info(f"총 {len(self.itemList)}개 판매취소 아이템 재등록 시작.")
+                self.itemNoExclude(driver, user_id=user_id)
+                time.sleep(2)
+                self.itemReg(driver, price_change_str=price_change_str, period=period)
+            else:
+                logging.info("해당 날짜에 취소된 아이템이 없습니다.")
+                self.info_signal.emit("알림", f"계정 [{user_id}]에 해당 날짜에 취소된 아이템이 없습니다.")
+        finally:
+            self._safe_quit_driver(driver)
+
+    def fileWrite(self, item_list, user_id=None):
+        uid = user_id if user_id is not None else self.ui.inputID.get()
+        try:
+            with open(self.filePath, mode='w', encoding='utf-8') as f:
+                json.dump({uid: item_list}, f, ensure_ascii=False, indent=4)
+            logging.info(f"아이템 목록을 {self.filePath}에 저장 (백업).")
+        except Exception as e:
+            logging.error(f"{self.filePath} 파일 저장 오류: {e}")
+
+    def auctionCancel(self, driver, user_id=None):
+        self.fileWrite(self.itemList, user_id=user_id)
+        logging.info("아이템 판매 취소 시작.")
+        for item_no in self.itemList:
+            try:
+                driver.get(f'http://sell3.auction.co.kr/SellBasic/Popup/DelistAuctionItem.aspx?itemNo={item_no}')
+                wait = WebDriverWait(driver, 10)
+                self._wait_until(wait, EC.presence_of_element_located, 'CANCEL_POPUP.reason_textarea').send_keys("끌어올림")
+                self._wait_until(wait, EC.element_to_be_clickable, 'CANCEL_POPUP.submit_button').click()
+                self._wait_until(wait, EC.element_to_be_clickable, 'CANCEL_POPUP.confirm_button').click()
+                logging.info(f"  > 아이템 취소 성공: {item_no}")
+            except Exception as e:
+                logging.error(f"아이템 {item_no} 취소 오류: {e}")
+
+    def itemNoExclude(self, driver, user_id=None):
+        logging.info("낙찰된 아이템 제외 작업을 시작합니다.")
+        biddable_items = list(filter(lambda item: self._is_biddable(driver, item), self.itemList))
+        for item in biddable_items:
+            self.itemList.remove(item)
+            logging.warning(f"  > 낙찰된 아이템 제외: {item}")
+        self.fileWrite(self.itemList, user_id=user_id)
+
+    def _is_biddable(self, driver, item_no):
+        try:
+            driver.get(f'https://itempage.auction.co.kr/DetailView.aspx?ItemNo={item_no}')
+            bidding_count_text = self._wait_until(
+                WebDriverWait(driver, 10), EC.presence_of_element_located, 'ITEM_PAGE.bid_count'
+            ).text.strip()
+            return int(bidding_count_text.replace(',', '')) > 0
+        except Exception as e:
+            logging.error(f"아이템 {item_no} 낙찰 정보 확인 오류: {e}")
+            return False
+
+    def itemReg(self, driver, price_change_str=None, period=None):
+        items_to_register = self.itemList
+        logging.info(f"아이템 재등록을 시작합니다 (대상: {len(items_to_register)}개)")
+
+        if price_change_str is None:
+            price_change_str = self.ui.inputChangePrice.get()
+        if period is None:
+            period = self.ui.period_radio.get()
+
+        price_change = 0
+        if price_change_str:
+            price_change = int(price_change_str)
+
+        end_hour = str(self.item_reg_options.get('end_hour', '00'))
+        end_min = str(self.item_reg_options.get('end_min', '00'))
+        shipping_type = str(self.item_reg_options.get('shipping_type', '2'))
+        shipping_price = str(self.item_reg_options.get('shipping_price', '3000'))
+
+        for item_no in items_to_register:
+            try:
+                driver.get(f'http://sell3.auction.co.kr/SellBasic/SellBasicDetail.aspx?htxtCopyItemNo={item_no}')
+                wait = WebDriverWait(driver, 5)
+                sel = self._wait_until(wait, EC.presence_of_element_located, 'ITEM_DETAIL.shipping_info_container')
+                driver.execute_script("arguments[0].removeAttribute('class'); return arguments[0];", sel)
+                self._wait_until(wait, EC.element_to_be_clickable, 'ITEM_DETAIL.period_radio', period=period).click()
+                hour_input = self._wait_until(wait, EC.presence_of_element_located, 'ITEM_DETAIL.end_hour_input')
+                hour_input.clear()
+                hour_input.send_keys(end_hour)
+                min_input = self._wait_until(wait, EC.presence_of_element_located, 'ITEM_DETAIL.end_min_input')
+                min_input.clear()
+                min_input.send_keys(end_min)
+                self._wait_until(wait, EC.element_to_be_clickable, 'ITEM_DETAIL.door_to_door_checkbox').click()
+
+                if price_change_str:
+                    start_price_elem = self._wait_until(
+                        wait, EC.presence_of_element_located, 'ITEM_DETAIL.start_price_input'
+                    )
+                    current_price = int(start_price_elem.get_attribute('value').replace(',', ''))
+                    start_price_elem.clear()
+                    start_price_elem.send_keys(str(current_price + price_change))
+
+                select_elem = self._wait_until(wait, EC.presence_of_element_located, 'ITEM_DETAIL.shipping_type_select')
+                Select(select_elem).select_by_value(shipping_type)
+                self._wait_until(wait, EC.presence_of_element_located, 'ITEM_DETAIL.shipping_price_input').send_keys(
+                    shipping_price
+                )
+                self._wait_until(wait, EC.element_to_be_clickable, 'ITEM_DETAIL.add_item_button').click()
+                logging.info(f"  > 아이템 재등록 성공: {item_no}")
+            except Exception as e:
+                logging.error(f"아이템 {item_no} 재등록 중 오류 발생: {e}")
+                continue
+
+        if os.path.isfile(self.filePath):
+            try:
+                os.remove(self.filePath)
+                logging.info(f"{self.filePath} 임시 파일을 삭제했습니다.")
+            except Exception as e:
+                logging.error(f"{self.filePath} 임시 파일 삭제 중 오류 발생: {e}")
