@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 from datetime import datetime
@@ -345,6 +346,43 @@ class AuctionLogic(QObject):
             self.error_signal.emit("로그인 오류", error_msg)
             return None
 
+    @staticmethod
+    def _extract_item_no(href, func_name):
+        if not href:
+            return None
+        match = re.search(rf"{re.escape(func_name)}\(\s*'([^']+)'", str(href))
+        return match.group(1).strip() if match else None
+
+    @staticmethod
+    def _extract_date(text):
+        if not text:
+            return ""
+        match = re.search(r"\d{4}-\d{2}-\d{2}", str(text))
+        return match.group(0) if match else ""
+
+    def _go_to_next_page(self, driver, wait, current_rows):
+        """다음 페이지 버튼을 클릭하고 이전 페이지 DOM이 실제로 교체(stale)될 때까지 대기합니다."""
+        try:
+            next_btn = self._wait_until(wait, EC.element_to_be_clickable, 'ITEM_LIST.next_page_button')
+        except (TimeoutException, NoSuchElementException):
+            return False
+
+        anchor_row = current_rows[0] if current_rows else None
+        next_btn.click()
+
+        if anchor_row is not None:
+            try:
+                WebDriverWait(driver, 10).until(EC.staleness_of(anchor_row))
+            except TimeoutException:
+                logging.warning("다음 페이지 클릭 후 목록 갱신이 감지되지 않아 수집을 종료합니다.")
+                return False
+        else:
+            time.sleep(1.5)
+
+        # 새 페이지 행이 렌더링될 때까지 대기
+        self._wait_and_find_elements(wait, 'ITEM_LIST.item_rows')
+        return True
+
     def reReg(self, div_loop=False, task_params=None):
         if task_params is not None:
             user_id = task_params.get('user_id', '')
@@ -381,36 +419,41 @@ class AuctionLogic(QObject):
                         logging.info("페이지에 아이템이 없습니다. 수집을 종료합니다.")
                         break
 
+                    added_on_page = 0
                     for item_row in item_rows:
                         try:
                             bidding_status_elem = item_row.find_element(By.CSS_SELECTOR, "td.situation > strong")
-                            if bidding_status_elem.text == "[경매] 입찰중":
-                                stop_selling_link = item_row.find_element(By.XPATH, ".//td[4]/div/a[1]")
-                                item_no = (
-                                    str(stop_selling_link.get_attribute('href'))
-                                    .replace("javascript:StopSellingAuction('", "")
-                                    .replace("', 'N')", "")
+                            if bidding_status_elem.text.strip() == "[경매] 입찰중":
+                                try:
+                                    stop_selling_link = item_row.find_element(
+                                        By.XPATH, ".//a[contains(@href, 'StopSellingAuction')]"
+                                    )
+                                except NoSuchElementException:
+                                    stop_selling_link = item_row.find_element(By.XPATH, ".//td[4]/div/a[1]")
+                                item_no = self._extract_item_no(
+                                    stop_selling_link.get_attribute('href'), 'StopSellingAuction'
                                 )
-                                if item_no not in self.itemList:
+                                if item_no and item_no not in self.itemList:
                                     self.itemList.append(item_no)
+                                    added_on_page += 1
                                     logging.info(f"  > 아이템 추가: {item_no}")
                         except NoSuchElementException:
                             logging.warning("아이템 행의 구조가 예상과 다릅니다. 해당 행을 건너뜁니다.")
                             continue
 
+                    logging.info(
+                        f"페이지 {page_count} 스캔 완료 (전체 {len(item_rows)}행 중 {added_on_page}건 추가, 누적 {len(self.itemList)}건)"
+                    )
                     stale_retries = 0
 
                     if div_loop and (len(self.itemList) >= 10):
                         logging.info("분할 동작: 아이템 10개 수집 완료.")
                         break
 
-                    try:
-                        self._wait_until(wait, EC.element_to_be_clickable, 'ITEM_LIST.next_page_button').click()
-                        time.sleep(1)
-                        page_count += 1
-                    except (TimeoutException, NoSuchElementException):
+                    if not self._go_to_next_page(driver, wait, item_rows):
                         logging.info("더 이상 페이지가 없습니다. 수집을 종료합니다.")
                         break
+                    page_count += 1
 
                 except StaleElementReferenceException:
                     stale_retries += 1
@@ -471,43 +514,81 @@ class AuctionLogic(QObject):
 
             page_count = 1
             max_pages = 100
+            max_stale_retries = 3
+            stale_retries = 0
+            older_pages_streak = 0
+
             while page_count <= max_pages:
                 try:
                     item_rows = self._wait_and_find_elements(wait, 'ITEM_LIST.item_rows')
                     if not item_rows:
                         logging.info("페이지에 아이템이 없습니다. 수집을 종료합니다.")
                         break
-                    for j in range(1, len(item_rows) + 1):
-                        biddingYn = self._wait_until(
-                            wait, EC.presence_of_element_located, 'ITEM_LIST.bidding_status', row=j
-                        )
-                        expireDate = self._wait_until(
-                            wait, EC.presence_of_element_located, 'ITEM_LIST.expire_date', row=j
-                        )
-                        expire_date_str = str(expireDate.get_attribute('innerHTML')).split(' ')[0]
-                        if str(biddingYn.get_attribute('innerHTML')) == expected_status and expire_date_str == error_date:
-                            elm = self._wait_until(
-                                wait, EC.presence_of_element_located, link_selector_key, row=j
+
+                    added_on_page = 0
+                    page_dates = []
+                    for item_row in item_rows:
+                        try:
+                            bidding_status_elem = item_row.find_element(By.CSS_SELECTOR, "td.situation > strong")
+                            expire_date_elem = item_row.find_element(By.CSS_SELECTOR, "td:nth-child(6)")
+                            status_text = bidding_status_elem.text.strip()
+                            expire_date_str = self._extract_date(
+                                expire_date_elem.text.strip() or expire_date_elem.get_attribute('innerHTML')
                             )
-                            item_no = (
-                                str(elm.get_attribute('href'))
-                                .replace("javascript:showRegistAgain('", "")
-                                .replace(f"', '{link_type_flag}')", "")
-                            )
-                            if item_no not in self.itemList:
-                                self.itemList.append(item_no)
-                                logging.info(f"  > {task_name} 아이템 추가: {item_no}")
-                        elif expire_date_str < error_date:
-                            raise NoSuchElementException
-                except (NoSuchElementException, TimeoutException):
-                    logging.info("페이지 내 아이템 수집 완료.")
-                    break
-                try:
-                    self._wait_until(wait, EC.element_to_be_clickable, 'ITEM_LIST.next_page_button').click()
-                    time.sleep(1)
+                            if expire_date_str:
+                                page_dates.append(expire_date_str)
+
+                            if status_text == expected_status and expire_date_str == error_date:
+                                try:
+                                    link_elem = item_row.find_element(
+                                        By.XPATH, ".//a[contains(@href, 'showRegistAgain')]"
+                                    )
+                                except NoSuchElementException:
+                                    link_elem = item_row.find_element(By.XPATH, ".//td[4]/div/a[1]")
+                                item_no = self._extract_item_no(
+                                    link_elem.get_attribute('href'), 'showRegistAgain'
+                                )
+                                if item_no and item_no not in self.itemList:
+                                    self.itemList.append(item_no)
+                                    added_on_page += 1
+                                    logging.info(f"  > {task_name} 아이템 추가: {item_no}")
+                        except NoSuchElementException:
+                            logging.warning("아이템 행의 구조가 예상과 다릅니다. 해당 행을 건너뜁니다.")
+                            continue
+
+                    logging.info(
+                        f"페이지 {page_count} 스캔 완료 (전체 {len(item_rows)}행 중 {added_on_page}건 추가, 누적 {len(self.itemList)}건)"
+                    )
+                    stale_retries = 0
+
+                    # 페이지 내 모든 유효 날짜가 대상 날짜보다 과거이고 추가 건수가 0인 상태가 2페이지 연속이면 종료
+                    if page_dates and max(page_dates) < error_date and added_on_page == 0:
+                        older_pages_streak += 1
+                        if older_pages_streak >= 2:
+                            logging.info("대상 날짜 이전 페이지 구간에 도달하여 수집을 종료합니다.")
+                            break
+                    else:
+                        older_pages_streak = 0
+
+                    if not self._go_to_next_page(driver, wait, item_rows):
+                        logging.info("더 이상 페이지가 없습니다.")
+                        break
                     page_count += 1
-                except (TimeoutException, NoSuchElementException):
-                    logging.info("더 이상 페이지가 없습니다.")
+
+                except StaleElementReferenceException:
+                    stale_retries += 1
+                    if stale_retries > max_stale_retries:
+                        logging.error(
+                            f"페이지 {page_count}에서 Stale 에러가 {max_stale_retries}회 초과 발생하여 수집을 중단합니다."
+                        )
+                        break
+                    logging.warning(
+                        f"Stale 에러 발생 ({stale_retries}/{max_stale_retries}), 현재 페이지 아이템 수집을 재시도합니다."
+                    )
+                    time.sleep(1)
+                    continue
+                except (NoSuchElementException, TimeoutException) as e:
+                    logging.error(f"페이지 처리 중 오류 발생: {e}. 수집을 종료합니다.")
                     break
 
             if self.itemList:
