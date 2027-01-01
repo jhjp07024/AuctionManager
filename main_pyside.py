@@ -33,13 +33,38 @@ def resource_path(relpath):
     return os.path.join(abspath, relpath)
 
 def ensure_config_file(config_path='config.ini'):
-    """단일 .exe 배포 환경에서 실행 폴더에 config.ini가 없으면 번들된 기본 설정을 복사합니다."""
+    """단일 .exe 배포 환경에서 실행 폴더에 config.ini가 없으면 복사하고, 버전 필드는 번들 버전으로 동기화합니다."""
+    bundled = resource_path(config_path)
     if not os.path.exists(config_path):
-        bundled = resource_path(config_path)
         if os.path.exists(bundled) and os.path.abspath(bundled) != os.path.abspath(config_path):
             with open(bundled, 'rb') as src, open(config_path, 'wb') as dst:
                 dst.write(src.read())
+    elif getattr(sys, 'frozen', False) and os.path.exists(bundled):
+        try:
+            bundled_cfg = configparser.ConfigParser()
+            bundled_cfg.read(bundled, encoding='utf-8')
+            bundled_ver = bundled_cfg.get('VERSION', 'current_version', fallback='').strip()
+            if bundled_ver:
+                local_cfg = configparser.ConfigParser()
+                local_cfg.read(config_path, encoding='utf-8')
+                local_ver = local_cfg.get('VERSION', 'current_version', fallback='').strip()
+                if local_ver != bundled_ver:
+                    if not local_cfg.has_section('VERSION'):
+                        local_cfg.add_section('VERSION')
+                    local_cfg.set('VERSION', 'current_version', bundled_ver)
+                    with open(config_path, 'w', encoding='utf-8') as f:
+                        local_cfg.write(f)
+        except Exception as e:
+            logging.warning(f"config.ini 버전 동기화 중 오류 (무시됨): {e}")
     return config_path
+
+
+def get_app_version(config_path='config.ini'):
+    """현재 실행 중인 앱의 실제 버전을 반환합니다 (frozen 환경은 번들된 config.ini 기준)."""
+    ver_source = resource_path(config_path) if getattr(sys, 'frozen', False) else config_path
+    cfg = configparser.ConfigParser()
+    cfg.read(ver_source, encoding='utf-8')
+    return cfg.get('VERSION', 'current_version', fallback='0.0.0').strip()
 
 def check_for_updates(current_version_str):
     """GitHub에서 최신 릴리스를 확인하고 업데이트 정보를 반환합니다."""
@@ -718,9 +743,7 @@ class MainApplication:
         ensure_config_file('config.ini')
         if getattr(sys, 'frozen', False):
             try:
-                config = configparser.ConfigParser()
-                config.read('config.ini', encoding='utf-8')
-                current_version = config.get('VERSION', 'current_version', fallback='0.0.0')
+                current_version = get_app_version('config.ini')
                 
                 update_info = check_for_updates(current_version)
                 if update_info:
