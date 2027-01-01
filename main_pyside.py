@@ -180,11 +180,29 @@ def run_updater(download_url):
                 ":cleanup\n"
                 "del /F /Q \"%~f0\" >NUL 2>&1\n"
             )
+            # PyInstaller 부모 프로세스의 _PYI_*/_MEIPASS 환경변수가 새 .exe로 상속되면
+            # 재실행 시 "Failed to load Python DLL" 오류가 발생하므로 배치 실행 전 제거한다.
+            clean_bat_header = (
+                "@echo off\n"
+                "setlocal\n"
+                "set _MEIPASS2=\n"
+                "set _PYI_APPLICATION_HOME_DIR=\n"
+                "set _PYI_ARCHIVE_FILE=\n"
+                "set _PYI_PARENT_PROCESS_LEVEL=\n"
+                "set _PYI_SPLASH_IPC=\n"
+                "set PYTHONHOME=\n"
+                "set PYTHONPATH=\n"
+            )
+            bat_content = bat_content.replace("@echo off\nsetlocal\n", clean_bat_header, 1)
             with open(bat_path, 'w', encoding='cp949', errors='replace') as bf:
                 bf.write(bat_content)
 
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if not k.upper().startswith(('_PYI_', '_MEIPASS', 'PYTHON'))
+            }
             creation_flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-            subprocess.Popen(['cmd', '/c', bat_path], creationflags=creation_flags)
+            subprocess.Popen(['cmd', '/c', bat_path], env=clean_env, creationflags=creation_flags)
             logging.info("업데이트 배치 스크립트를 실행하고 프로그램을 종료합니다.")
             sys.exit(0)
         else:  # 개발 환경

@@ -61,8 +61,12 @@ def main():
         moved_to_old = True
         os.rename(download_path, exe_path)
 
-        # 4. 새 프로그램 실행
-        subprocess.Popen([exe_path])
+        # 4. 새 프로그램 실행 (PyInstaller 부모 환경변수 상속 제거)
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if not k.upper().startswith(('_PYI_', '_MEIPASS', 'PYTHON'))
+        }
+        subprocess.Popen([exe_path], env=clean_env)
 
     except Exception as e:
         show_error(f"업데이트 실패: {e}")
