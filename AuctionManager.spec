@@ -77,6 +77,13 @@ a = Analysis(
     noarchive=False,
 )
 
+# GitHub Actions(Windows Server + SDK) 환경에서 번들되는 UCRT/api-ms-win DLL이
+# Windows 10/11 사용자 PC에서 python312.dll 초기화 오류를 유발하는 문제 방지
+a.binaries = [
+    b for b in a.binaries
+    if not b[0].lower().startswith('api-ms-win-') and b[0].lower() != 'ucrtbase.dll'
+]
+
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 exe = EXE(
