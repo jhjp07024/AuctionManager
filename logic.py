@@ -407,7 +407,7 @@ class AuctionLogic(QObject):
                 return
 
             page_count = 1
-            max_pages = 100
+            max_pages = 10000
             max_stale_retries = 3
             stale_retries = 0
             total_rows_scanned = 0
@@ -519,7 +519,7 @@ class AuctionLogic(QObject):
                 return
 
             page_count = 1
-            max_pages = 100
+            max_pages = 10000
             max_stale_retries = 3
             stale_retries = 0
             older_pages_streak = 0
@@ -534,7 +534,7 @@ class AuctionLogic(QObject):
 
                     total_rows_scanned += len(item_rows)
                     added_on_page = 0
-                    page_dates = []
+                    matched_status_dates = []
                     for item_row in item_rows:
                         try:
                             bidding_status_elem = item_row.find_element(By.CSS_SELECTOR, "td.situation > strong")
@@ -543,23 +543,24 @@ class AuctionLogic(QObject):
                             expire_date_str = self._extract_date(
                                 expire_date_elem.text.strip() or expire_date_elem.get_attribute('innerHTML')
                             )
-                            if expire_date_str:
-                                page_dates.append(expire_date_str)
 
-                            if status_text == expected_status and expire_date_str == error_date:
-                                try:
-                                    link_elem = item_row.find_element(
-                                        By.XPATH, ".//a[contains(@href, 'showRegistAgain')]"
+                            if status_text == expected_status:
+                                if expire_date_str:
+                                    matched_status_dates.append(expire_date_str)
+                                if expire_date_str == error_date:
+                                    try:
+                                        link_elem = item_row.find_element(
+                                            By.XPATH, ".//a[contains(@href, 'showRegistAgain')]"
+                                        )
+                                    except NoSuchElementException:
+                                        link_elem = item_row.find_element(By.XPATH, ".//td[4]/div/a[1]")
+                                    item_no = self._extract_item_no(
+                                        link_elem.get_attribute('href'), 'showRegistAgain'
                                     )
-                                except NoSuchElementException:
-                                    link_elem = item_row.find_element(By.XPATH, ".//td[4]/div/a[1]")
-                                item_no = self._extract_item_no(
-                                    link_elem.get_attribute('href'), 'showRegistAgain'
-                                )
-                                if item_no and item_no not in self.itemList:
-                                    self.itemList.append(item_no)
-                                    added_on_page += 1
-                                    logging.info(f"  > {task_name} 아이템 추가: {item_no}")
+                                    if item_no and item_no not in self.itemList:
+                                        self.itemList.append(item_no)
+                                        added_on_page += 1
+                                        logging.info(f"  > {task_name} 아이템 추가: {item_no}")
                         except NoSuchElementException:
                             logging.warning("아이템 행의 구조가 예상과 다릅니다. 해당 행을 건너뜁니다.")
                             continue
@@ -569,13 +570,13 @@ class AuctionLogic(QObject):
                     )
                     stale_retries = 0
 
-                    # 페이지 내 모든 유효 날짜가 대상 날짜보다 과거이고 추가 건수가 0인 상태가 2페이지 연속이면 종료
-                    if page_dates and max(page_dates) < error_date and added_on_page == 0:
+                    # 찾는 상태(expected_status)의 날짜만 기준으로 삼아, 다른 상태(판매취소 등)가 앞에 많아도 조기 종료하지 않음
+                    if matched_status_dates and max(matched_status_dates) < error_date and added_on_page == 0:
                         older_pages_streak += 1
                         if older_pages_streak >= 2:
-                            logging.info("대상 날짜 이전 페이지 구간에 도달하여 수집을 종료합니다.")
+                            logging.info(f"대상 상태({expected_status})의 이전 날짜 구간에 도달하여 수집을 종료합니다.")
                             break
-                    else:
+                    elif matched_status_dates:
                         older_pages_streak = 0
 
                     if not self._go_to_next_page(driver, wait, item_rows):
