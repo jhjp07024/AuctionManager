@@ -1,5 +1,6 @@
 # logic.py
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
 import os
@@ -8,6 +9,8 @@ import tempfile
 import time
 from datetime import datetime
 
+import requests
+from requests.adapters import HTTPAdapter
 import undetected_chromedriver as uc
 from apscheduler.schedulers.background import BackgroundScheduler
 from PySide6.QtCore import QObject, Signal
@@ -15,6 +18,7 @@ from selenium.common.exceptions import (
     NoSuchElementException,
     StaleElementReferenceException,
     TimeoutException,
+    WebDriverException,
 )
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
@@ -223,6 +227,31 @@ class AuctionLogic(QObject):
             'run_count': self._scheduler_run_count,
         }
 
+    def _run_scheduled_accounts(self, div_loop, accounts, task_params):
+        """다중 계정 순회 시 Chrome 드라이버를 1회만 기동해 쿠키 초기화 후 재사용합니다."""
+        base_params = dict(task_params) if task_params is not None else {}
+        shared_driver = self._initialize_driver()
+        if not shared_driver:
+            return
+        try:
+            for idx, account in enumerate(accounts):
+                if idx > 0:
+                    try:
+                        shared_driver.switch_to.default_content()
+                        shared_driver.delete_all_cookies()
+                    except WebDriverException:
+                        logging.warning("공유 WebDriver 세션이 끊어져 새 드라이버로 재초기화합니다.")
+                        self._safe_quit_driver(shared_driver)
+                        shared_driver = self._initialize_driver()
+                        if not shared_driver:
+                            return
+                job_params = dict(base_params)
+                job_params['user_id'] = account.get('auction_id', '')
+                job_params['password'] = account.get('auction_password', '')
+                self.reReg(div_loop=div_loop, task_params=job_params, shared_driver=shared_driver)
+        finally:
+            self._safe_quit_driver(shared_driver)
+
     def divLoopJob(self, accounts=None, task_params=None):
         diff = datetime.now() - self.loopStartDay
         if diff.days > 0:
@@ -237,12 +266,7 @@ class AuctionLogic(QObject):
             logging.warning("작업 대상 계정이 없어 분할 동작을 건너뜁니다.")
             return
         self._scheduler_run_count += 1
-        base_params = dict(task_params) if task_params is not None else {}
-        for account in accounts:
-            job_params = dict(base_params)
-            job_params['user_id'] = account.get('auction_id', '')
-            job_params['password'] = account.get('auction_password', '')
-            self.reReg(div_loop=True, task_params=job_params)
+        self._run_scheduled_accounts(True, accounts, task_params)
 
     def loopJob(self, accounts=None, task_params=None):
         diff = datetime.now() - self.loopStartDay
@@ -258,21 +282,25 @@ class AuctionLogic(QObject):
             logging.warning("작업 대상 계정이 없어 연속 동작을 건너뜁니다.")
             return
         self._scheduler_run_count += 1
-        base_params = dict(task_params) if task_params is not None else {}
-        for account in accounts:
-            job_params = dict(base_params)
-            job_params['user_id'] = account.get('auction_id', '')
-            job_params['password'] = account.get('auction_password', '')
-            self.reReg(div_loop=False, task_params=job_params)
+        self._run_scheduled_accounts(False, accounts, task_params)
 
     def _initialize_driver(self):
         """
-        undetected_chromedriver를 사용하여 봇 탐지를 우회하는 WebDriver를 초기화합니다.
+        undetected_chromedriver를 사용하여 봇 탐지를 우회하고 경량화된(eager + 이미지 차단) WebDriver를 초기화합니다.
         """
         try:
             logging.info("Undetected WebDriver 초기화를 시작합니다...")
             options = uc.ChromeOptions()
+            options.page_load_strategy = 'eager'
             options.add_argument('--disable-popup-blocking')
+            options.add_argument('--blink-settings=imagesEnabled=false')
+            options.add_experimental_option(
+                'prefs',
+                {
+                    'profile.managed_default_content_settings.images': 2,
+                    'profile.default_content_setting_values.notifications': 2,
+                },
+            )
 
             if self.browser_options['headless']:
                 options.add_argument('--headless')
@@ -384,7 +412,7 @@ class AuctionLogic(QObject):
         self._wait_and_find_elements(wait, 'ITEM_LIST.item_rows')
         return True
 
-    def reReg(self, div_loop=False, task_params=None):
+    def reReg(self, div_loop=False, task_params=None, shared_driver=None):
         if task_params is not None:
             user_id = task_params.get('user_id', '')
             password = task_params.get('password', '')
@@ -398,7 +426,8 @@ class AuctionLogic(QObject):
 
         logging.info(f"--- 계정 [{user_id}] 재등록 작업 시작 (분할: {div_loop}) ---")
         self.itemList.clear()
-        driver = self._initialize_driver()
+        owns_driver = shared_driver is None
+        driver = shared_driver if shared_driver is not None else self._initialize_driver()
         if not driver:
             return
 
@@ -489,7 +518,8 @@ class AuctionLogic(QObject):
             else:
                 logging.info(f"계정 [{user_id}]에 재등록할 아이템이 없습니다.")
         finally:
-            self._safe_quit_driver(driver)
+            if owns_driver:
+                self._safe_quit_driver(driver)
 
     def _collect_and_reregister_by_status(
         self, task_name, expected_status, link_selector_key, link_type_flag, empty_msg, task_params=None
@@ -729,12 +759,112 @@ class AuctionLogic(QObject):
                 f"취소 실패 {len(failed_cancel)}건은 중복 등록 방지를 위해 재등록에서 제외됩니다: {', '.join(failed_cancel[:10])}"
             )
 
+    @staticmethod
+    def _parse_bid_count_html(html_text):
+        """상세 페이지 HTML에서 입찰수 숫자를 파싱합니다. 실패 시 None을 반환합니다."""
+        if not html_text:
+            return None
+        match = re.search(
+            r"<dt>\s*입찰수\s*</dt>\s*<dd[^>]*>.*?class=[\"'][^\"']*num_thm[^\"']*[\"'][^>]*>\s*([0-9,]+)\s*<",
+            html_text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not match:
+            return None
+        return int(match.group(1).replace(',', ''))
+
+    def _build_http_session_from_driver(self, driver):
+        """로그인된 Chrome 드라이버의 쿠키와 User-Agent를 requests.Session으로 이식합니다."""
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        session.mount('https://', adapter)
+        session.mount('http://', adapter)
+        try:
+            ua = driver.execute_script("return navigator.userAgent;") or ""
+        except Exception:
+            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        session.headers.update({
+            'User-Agent': ua,
+            'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+            'Referer': 'https://sell3.auction.co.kr/',
+        })
+        try:
+            for c in driver.get_cookies():
+                session.cookies.set(c['name'], c['value'], domain=c.get('domain', ''))
+        except Exception as e:
+            logging.warning(f"HTTP 세션 쿠키 복사 중 오류 (계속 진행): {e}")
+        return session
+
+    def _is_biddable_http(self, session, item_no):
+        """HTTP로 입찰수를 빠르게 조회합니다. 성공 시 bool, 차단/파싱 실패 시 None 반환."""
+        try:
+            resp = session.get(
+                f'https://itempage.auction.co.kr/DetailView.aspx?ItemNo={item_no}',
+                timeout=6,
+            )
+            if resp.status_code != 200:
+                return None
+            bid_count = self._parse_bid_count_html(resp.text)
+            if bid_count is None:
+                return None
+            return bid_count > 0
+        except Exception:
+            return None
+
     def itemNoExclude(self, driver, user_id=None):
-        logging.info("낙찰된 아이템 제외 작업을 시작합니다.")
-        biddable_items = list(filter(lambda item: self._is_biddable(driver, item), self.itemList))
-        for item in biddable_items:
+        if not self.itemList:
+            return
+        started_at = time.time()
+        logging.info(f"낙찰된 아이템 제외 작업을 시작합니다 (대상: {len(self.itemList)}개).")
+
+        biddable_set = set()
+        fallback_items = []
+        http_checked = 0
+        session = self._build_http_session_from_driver(driver)
+
+        try:
+            # 1건 프로브로 HTTP 조회 가능 여부를 먼저 확인 (403 차단 시 즉시 Selenium으로 전환)
+            first_item = self.itemList[0]
+            first_res = self._is_biddable_http(session, first_item)
+            if first_res is not None:
+                http_checked += 1
+                if first_res:
+                    biddable_set.add(first_item)
+                remaining = self.itemList[1:]
+                if remaining:
+                    with ThreadPoolExecutor(max_workers=5) as executor:
+                        future_map = {
+                            executor.submit(self._is_biddable_http, session, item): item
+                            for item in remaining
+                        }
+                        for fut in as_completed(future_map):
+                            item = future_map[fut]
+                            res = fut.result()
+                            if res is None:
+                                fallback_items.append(item)
+                            else:
+                                http_checked += 1
+                                if res:
+                                    biddable_set.add(item)
+            else:
+                logging.info("HTTP 고속 조회가 제한되어 Selenium 조회로 전환합니다.")
+                fallback_items = list(self.itemList)
+        finally:
+            session.close()
+
+        for item in fallback_items:
+            if self._is_biddable(driver, item):
+                biddable_set.add(item)
+
+        excluded_items = [item for item in self.itemList if item in biddable_set]
+        for item in excluded_items:
             self.itemList.remove(item)
             logging.warning(f"  > 낙찰된 아이템 제외: {item}")
+
+        elapsed = time.time() - started_at
+        logging.info(
+            f"낙찰 제외 완료: HTTP {http_checked}건 / Selenium {len(fallback_items)}건 → 제외 {len(excluded_items)}건 ({elapsed:.1f}초)"
+        )
         self.fileWrite(self.itemList, user_id=user_id)
 
     def _is_biddable(self, driver, item_no):
