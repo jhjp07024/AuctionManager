@@ -522,6 +522,7 @@ class MainController(QObject):
         self.logic.error_signal.connect(self.ui.show_error_message)
         self.logic.info_signal.connect(self.ui.show_info_message)
         self.logic.scheduler_state_changed.connect(self.ui.set_scheduler_running)
+        self.logic.backup_updated.connect(self._refresh_backup_ui)
 
         self.ui.id_combo.currentTextChanged.connect(self._on_id_selected)
         self.ui.re_reg_button.clicked.connect(lambda: self._start_task(self.logic.reReg, False))

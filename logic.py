@@ -26,6 +26,7 @@ class AuctionLogic(QObject):
     error_signal = Signal(str, str)
     info_signal = Signal(str, str)
     scheduler_state_changed = Signal(bool)
+    backup_updated = Signal()
 
     def __init__(self, ui, file_path, selectors, browser_options, item_reg_options=None):
         super().__init__()
@@ -480,8 +481,11 @@ class AuctionLogic(QObject):
             if self.itemList:
                 logging.info(f"총 {len(self.itemList)}개 아이템 취소/재등록 시작.")
                 self.auctionCancel(driver, user_id=user_id)
-                time.sleep(2)
-                self.itemReg(driver, price_change_str=price_change_str, period=period, user_id=user_id)
+                if self.itemList:
+                    time.sleep(2)
+                    self.itemReg(driver, price_change_str=price_change_str, period=period, user_id=user_id)
+                else:
+                    logging.warning(f"계정 [{user_id}] 취소 성공 아이템이 없어 재등록을 건너뜁니다.")
             else:
                 logging.info(f"계정 [{user_id}]에 재등록할 아이템이 없습니다.")
         finally:
@@ -651,6 +655,7 @@ class AuctionLogic(QObject):
             try:
                 os.remove(self.filePath)
                 logging.info(f"{self.filePath} 임시 파일을 삭제했습니다.")
+                self.backup_updated.emit()
             except Exception as e:
                 logging.error(f"{self.filePath} 임시 파일 삭제 중 오류 발생: {e}")
 
@@ -692,22 +697,37 @@ class AuctionLogic(QObject):
             with open(self.filePath, mode='w', encoding='utf-8') as f:
                 json.dump({uid: item_list}, f, ensure_ascii=False, indent=4)
             logging.info(f"아이템 목록을 {self.filePath}에 저장 (백업).")
+            self.backup_updated.emit()
         except Exception as e:
             logging.error(f"{self.filePath} 파일 저장 오류: {e}")
 
     def auctionCancel(self, driver, user_id=None):
-        self.fileWrite(self.itemList, user_id=user_id)
         logging.info("아이템 판매 취소 시작.")
-        for item_no in self.itemList:
+        canceled_items = []
+        failed_cancel = []
+        for item_no in list(self.itemList):
             try:
                 driver.get(f'http://sell3.auction.co.kr/SellBasic/Popup/DelistAuctionItem.aspx?itemNo={item_no}')
                 wait = WebDriverWait(driver, 10)
                 self._wait_until(wait, EC.presence_of_element_located, 'CANCEL_POPUP.reason_textarea').send_keys("끌어올림")
                 self._wait_until(wait, EC.element_to_be_clickable, 'CANCEL_POPUP.submit_button').click()
                 self._wait_until(wait, EC.element_to_be_clickable, 'CANCEL_POPUP.confirm_button').click()
+                canceled_items.append(item_no)
                 logging.info(f"  > 아이템 취소 성공: {item_no}")
             except Exception as e:
+                failed_cancel.append(item_no)
                 logging.error(f"아이템 {item_no} 취소 오류: {e}")
+
+        self.itemList = canceled_items
+        if canceled_items:
+            self.fileWrite(canceled_items, user_id=user_id)
+        else:
+            self.clear_pending_backup()
+
+        if failed_cancel:
+            logging.warning(
+                f"취소 실패 {len(failed_cancel)}건은 중복 등록 방지를 위해 재등록에서 제외됩니다: {', '.join(failed_cancel[:10])}"
+            )
 
     def itemNoExclude(self, driver, user_id=None):
         logging.info("낙찰된 아이템 제외 작업을 시작합니다.")
